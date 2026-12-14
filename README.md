@@ -1,133 +1,88 @@
 <div align="center">
 
-# Evidence RAG Workbench
+![Evidence Studio](docs/media/banner.png)
 
-**带原文引用的本地知识库问答工作台**
+**本地 RAG 知识库 · 从回答中的引用回到原文，随时查看历史快照。**
 
-把技术文档、学习笔记和项目资料组织成独立知识库，检索相关内容、生成回答，并保留可展开的原文依据与历史记录。
+![API · FastAPI](https://img.shields.io/badge/API-FastAPI-087F73?style=flat-square)
+![Vectors · Qdrant](https://img.shields.io/badge/Vectors-Qdrant-B34566?style=flat-square)
+![Ranking · BM25 + RRF](https://img.shields.io/badge/Ranking-BM25%20%2B%20RRF-4257A3?style=flat-square)
+![UI · React](https://img.shields.io/badge/UI-React-325B7C?style=flat-square)
 
-![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
-![React](https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)
-![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
-
-[功能介绍](#功能介绍) · [技术设计](#技术设计) · [快速开始](#快速开始) · [详细文档](#详细文档)
+**简体中文** · [English](README.en.md)　|　[动态演示](#动态演示) · [问答示例](#问答示例) · [快速开始](#快速开始) · [技术设计](#技术设计) · [评测方法](#评测方法) · [使用边界](#使用边界)
 
 </div>
 
-## 项目简介
+## 动态演示
 
-在个人资料中找答案，常遇到两类问题：关键词检索难以覆盖不同措辞，直接让模型回答又难以确认依据。这个项目把**文档管理、混合检索、引用问答和历史追溯**放进同一个中文 Web 工作台。
+![索引一份开发手册，提问并展开原文，再从历史记录回看引用。](docs/media/demo.gif)
 
-用户先选择知识库、上传并索引资料，再围绕材料提问。回答关联具体文档片段，可展开查看原文；材料不足或引用不合规时，系统给出拒答，而不是直接展示未经约束的生成结果。
+[查看 MP4 · 18 秒](docs/media/demo.mp4) · 演示使用实际前端、示例数据和模拟接口。
 
-适用于个人技术资料查阅、学习笔记整理和 RAG 检索方案实验。应用面向单用户本地部署，支持接入用户自备的 OpenAI-compatible 生成模型服务。
+索引一份开发手册，提问并展开原文，再从历史记录回看引用。
 
-首版优先兼容 **DeepSeek API**，在网页设置自己的接口地址、模型名和 API Key；项目不提供公共密钥或共享额度。
+## 问答示例
 
-## 功能介绍
+**“LangGraph 靠什么恢复上次对话？”** 展开回答中的 `[S1]`，就能对照 `checkpoints.md` 的 Threads 小节，核对 `thread_id` 在保存和恢复状态时的作用。
 
-### 多知识库管理
+<details>
+<summary>展开完整的 LangGraph 原文引用截图</summary>
 
-按主题创建知识库并在侧栏切换，例如“框架文档”“课程笔记”“项目资料”。上传、检索和历史查询都限定在当前知识库内，避免不同主题的资料混入回答。
+![展开引用 S1，查看 LangGraph 检查点文档中的原文](docs/images/citation-example.png)
 
-### 多格式文档与批量索引
-
-支持 **Markdown、TXT、DOCX、可复制文本 PDF**，可多选上传、逐份索引或批量开始索引。页面展示文件状态、当前处理文件、批次进度和失败信息；删除文档时同步清理应用副本及对应向量，不修改用户原始文件。
-
-解析保留标题、段落或 PDF 页码等定位信息，让检索结果可以回到具体内容。扫描 PDF 不会伪装成已完成索引，而会提示解析失败。
-
-### 语义与关键词混合检索
-
-本地 multilingual-e5-small 负责中英文语义表示，BM25 补充错误码、接口名等词项匹配，RRF 融合两路候选排名。用户可在设置页调整每次问答使用的来源数量（1–5 条）。
-
-### 带原文引用的问答
-
-模型根据检索片段组织回答，页面支持 Markdown 展示。每条回答的引用可独立展开，查看**文件名、片段定位和原文内容**，便于判断回答依据，而不是只看到一个无法核验的来源标签。
-
-![基于 LangGraph 文档的问答与原文引用展开](docs/images/citation-example.png)
-
-*LangGraph 文档问答示例：展开回答中的引用，查看对应文件、段落定位和原文。*
-
-### 证据不足时拒答
-
-生成前检查候选证据，生成后检查有效引用。无可靠依据、引用缺失或越界，以及命中部分不可信材料指令规则时，会返回明确提示。模型配置和网络异常也通过独立错误事件反馈，不将失败输出当作正常答案保存。
-
-### 历史会话与引用快照
-
-问答及实际引用写入本地 SQLite，可按知识库打开历史会话。引用保存文档版本、定位和原文快照；即使原文后来被删除，已保存的引用快照仍可追溯当时的依据。
-
-## 技术设计
-
-- **前端交互**：React + TypeScript + Vite，覆盖知识库切换、批量索引进度、Markdown 回答和引用展开。
-- **应用接口**：Python + FastAPI + Pydantic，负责文档生命周期、请求约束和 SSE 事件返回。
-- **检索与索引**：multilingual-e5-small 生成 384 维向量，Qdrant 保存向量和来源元数据；BM25 与向量结果通过 RRF 融合。
-- **数据持久化**：SQLite 管理知识库、文档任务和会话；引用原文作为快照保存，不依赖原文文件持续存在。
-- **本地交付**：Docker Compose 运行应用与 Qdrant，分别持久化业务数据、向量数据和模型缓存。
-
-三个关键取舍：
-
-1. **先检索再生成**：将候选片段及引用编号放入模型上下文，而不是让模型凭记忆回答。RRF 用于排名融合，当前没有额外的神经 Reranker。
-2. **先校验再展示**：后端缓冲完整生成内容并校验引用，再发送 SSE 事件，避免无效答案已经展示却无法撤回；因此不是逐 Token 即时展示。
-3. **索引与历史分工存储**：Qdrant 服务于检索，SQLite 保存业务状态及引用快照；向量查询强制携带知识库过滤条件。
+</details>
 
 ## 快速开始
 
-### 1. 先安装 Docker Desktop
+在本机安装 Docker 和 **Compose 2.24+**，启动 Linux 容器引擎。在仓库根目录运行以下命令。
 
-Windows 用户先从 [Docker 官方下载与安装页](https://docs.docker.com/desktop/setup/install/windows-install/) 选择适合自己电脑的 Docker Desktop，按官方说明完成 WSL 2 / 虚拟化配置。安装后打开 Docker Desktop，等待 Linux 容器引擎就绪。需要 **Docker Compose 2.24+**，项目启动器不会代你安装 Docker 或修改系统设置。
-
-下载本仓库并解压，或使用 Git 克隆。在项目根目录打开 PowerShell，首次构建运行：
-
-```powershell
-& '.\Evidence Studio.cmd' -Build
-```
-
-首次需要下载依赖、构建应用镜像和拉取 Qdrant，耗时取决于网络。应用数据、向量与模型缓存分别持久化。启动器就绪后自动打开 **<http://127.0.0.1:8000>**；失败会保留提示。
-
-### 2. 日常双击快捷启动
-
-首次构建完成后，双击根目录的 **`Evidence Studio.cmd`** 即可。脚本自动寻找 Docker，不依赖开发者盘符；日常启动不自动重新构建或拉取镜像。更新项目代码后，可再次显式使用 `-Build`。
-
-其他系统或偏好终端的用户可使用标准命令：
-
-```powershell
+```sh
 docker compose up -d --build
 docker compose ps
 ```
 
-非标准 Docker 安装路径、无浏览器模式、数据备份和故障排查见 [运行与配置指南](docs/setup.md)。
+也可以在 Windows PowerShell 中运行 `& '.\Evidence Studio.cmd' -Build`。首次构建完成后，日常双击 `Evidence Studio.cmd` 即可。
 
-### 3. 网页填写自己的 DeepSeek API
+1. 打开 <http://127.0.0.1:8000>，新建知识库。上传 [workflow_design.md](evaluation/controlled_docs/workflow_design.md) 并索引。首次索引会从 ModelScope 下载 E5 模型。
+2. 在「设置 → 生成模型」填入兼容 OpenAI 聊天接口的服务地址、模型名和个人 API Key。保存配置无需调用模型，测试连接和问答可能计费。
+3. 试问 **“日历接口返回 5xx 和缺少课程名时，分别该怎么处理？”** 展开引用，检查回答有没有区分短暂故障和用户需要补充的信息。原文写的是**最多尝试三次**，包含首次请求。
 
-进入左侧 **设置 → 生成模型 · 自备 API**：
+<details>
+<summary>文件格式、模型配置和日常使用</summary>
 
-- 接口地址：`https://api.deepseek.com`。
-- 模型名称：默认示例 `deepseek-flash`，也可填写账号实际有权调用的模型；以 [DeepSeek 官方文档](https://api-docs.deepseek.com/) 为准。
-- API Key：从 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 获取并填写自己的密钥。
+- 支持批量索引 Markdown、TXT、DOCX 和带文本层的 PDF。扫描件需要先做 OCR。检索和历史记录按知识库隔离。
+- 可使用 DeepSeek 等兼容服务。以账号可用的模型为准，项目不提供公共额度。未设置生成模型时仍能导入和索引文档。
+- 网页保存的完整配置优先于 `.env`。更换接口地址时要重新输入密钥。更新代码后如需重建，重新运行带 `-Build` 的启动命令。
+- 安装、备份、数据卷和故障排查见[运行与配置指南](docs/setup.md)。
 
-点击 **保存配置**，下一次问答生效，无需重启。保存不调用模型；**测试连接（可能计费）** 是单独的主动操作，不会自动保存。实际问答也会消耗你自己的 API 额度，网页版订阅或其他 Coding Plan 不保证可用于此接口。
+</details>
 
-密钥保存在后端本机 `runtime-config/model.json`，不回显、不写浏览器存储、不打进镜像，Git 已排除此目录。它仍是本机明文文件，不要分享或截图。原有 `.env` 配置继续兼容，网页保存的完整配置优先；更换接口地址需重新输入密钥。
+## 技术设计
 
-### 4. 体验完整路径
+React 和 TypeScript 负责问答界面。FastAPI 协调文档索引、检索、生成与历史记录。
 
-创建知识库 → 上传资料 → 完成索引 → 提问 → 展开引用 → 从历史记录重新打开回答。
+| 问题 | 实现与取舍 |
+| --- | --- |
+| 资料里既有自然语言，也有接口名和错误码 | [索引](backend/src/evidence_rag/indexing.py)使用本地 multilingual-e5-small 和 Qdrant。[检索](backend/src/evidence_rag/retrieval.py)用 RRF 合并向量检索与 BM25 的排名，避免直接相加两种分数。 |
+| 模型引用了不存在的片段 | [回答服务](backend/src/evidence_rag/answering.py)在生成前检查候选证据，缓冲完整回答并校验引用编号，再通过 SSE 返回。用户会多等一段时间，但无效引用可以在展示前被拦截。 |
+| 原文件后来删了，旧回答还能核对吗？ | SQLite 保存当时引用的原文、位置和版本。移除单篇文档后仍可查看快照，删除整个知识库会连同其历史一起删除。 |
 
-可先上传 [原创受控文档](evaluation/controlled_docs/) 中的 Markdown 文件，再针对原文提问；这些材料是虚构测试语料。也可以询问一个材料未涉及的问题，观察拒答表现。
+## 评测方法
 
-首次索引会从 ModelScope 下载本地 E5 模型。未配置生成模型也可先管理和索引资料；问答时，问题和选中片段会发送给你配置的模型服务商。
+**检索到了目标文档，回答就一定引用了它吗？** 可以分别检查三个环节。
 
-开发环境安装、配置项、数据卷与故障排查见 [运行与配置指南](docs/setup.md)。
+1. 目标文档是否进入前五个检索结果？
+2. 回答实际引用的文档里是否有目标文档？[事件解析代码](backend/src/evidence_rag/live_evaluation.py)用 `done.citation_labels` 筛选引用。
+3. 证据不足时有没有拒答？证据充分时有没有误拒？
+
+40 条受控样例与 10 条 LangGraph 文档题使用不同材料。旧脚本曾将全部候选来源计为引用，不能用那次统计推断回答质量。复现实验前请先读[评测与验证说明](docs/evaluation.md)。
 
 ## 使用边界
 
-- 文档和 Embedding 索引在本地处理，但问题与选中的材料片段会发送给配置的生成模型服务商；先确认资料允许出网。
-- 引用编号合法不等于逐句结论已被证明。拒答与材料指令过滤是规则约束，不承诺零幻觉或完整事实核验。
-- 当前不提供多用户鉴权、公网部署、OCR、复杂表格解析、URL 导入或神经重排。不要直接将服务暴露到公共网络。
-- 上传副本、历史引用快照、模型配置和运行日志可能包含敏感信息；分享前先检查，密钥和运行数据不随仓库发布。
+- 这是单用户本地应用。文档解析和向量索引在本机完成，**问题和选中的片段会发送给配置的模型服务商**。请勿公开部署或上传未经授权的资料。
+- API Key 以明文保存在本机 `runtime-config/model.json`。不要分享配置目录、日志、会话快照或数据卷。
+- 校验引用编号不能证明每句话都受到原文支持。重要结论请展开引用核对。
 
 ## 详细文档
 
-- [运行与配置指南](docs/setup.md)：开发安装、容器维护、持久化与常见问题。
-- [API 与事件说明](docs/api.md)：接口分组、请求示例与 SSE 协议。
+[运行与配置](docs/setup.md) · [接口与 SSE 事件](docs/api.md) · [评测与复现](docs/evaluation.md)

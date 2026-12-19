@@ -117,6 +117,59 @@ def qa_app(tmp_path):
     return app
 
 
+def test_bm25_cache_tracks_index_changes(qa_app, monkeypatch):
+    kb = create_knowledge_base(qa_app)["id"]
+    retriever = qa_app.state.retriever
+    reads = []
+    original = retriever.index.list_chunks
+
+    def track(key):
+        reads.append(key)
+        return original(key)
+
+    monkeypatch.setattr(retriever.index, "list_chunks", track)
+    first = upload_and_index(qa_app, kb, "first.txt", b"State persistence")
+    assert retriever.hybrid_search(kb, "state")
+    assert retriever.hybrid_search(kb, "persistence")
+    assert reads == [kb]
+    upload_and_index(qa_app, kb, "second.txt", b"Memory checkpoints")
+    assert len(retriever.hybrid_search(kb, "state")) == 2
+    qa_app.state.services.delete_document(kb, first["id"])
+    assert [r["original_filename"] for r in retriever.hybrid_search(kb, "state")] == ["second.txt"]
+    qa_app.state.indexing_service.rebuild_knowledge_base(kb)
+    assert retriever.hybrid_search(kb, "memory")
+    retriever.index.delete_knowledge_base_vectors(kb)
+    assert not retriever.hybrid_search(kb, "state")
+    assert reads == [kb] * 5
+
+
+def test_cache_switches_libraries_and_handles_non_word_text(qa_app):
+    first = create_knowledge_base(qa_app)["id"]
+    second = qa_app.state.services.create_knowledge_base("Other")["id"]
+    upload_and_index(qa_app, first, "symbols.txt", b"!!!")
+    upload_and_index(qa_app, second, "state.txt", b"State persistence")
+    for kb, name in ((first, "symbols.txt"), (second, "state.txt"), (first, "symbols.txt")):
+        results = qa_app.state.retriever.hybrid_search(kb, "state")
+        assert [item["original_filename"] for item in results] == [name]
+
+
+def test_stream_retrieval_runs_off_event_loop(qa_app, monkeypatch):
+    import threading
+
+    threads = []
+
+    def search(*args):
+        threads.append(threading.get_ident())
+        return []
+
+    async def stream():
+        return [event async for event in qa_app.state.answer_service.stream_events("kb", "query")]
+
+    monkeypatch.setattr(qa_app.state.retriever, "hybrid_search", search)
+    assert asyncio.run(stream())
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
+
+
 def test_vector_baseline_and_rrf_hybrid_retrieval_are_available(qa_app) -> None:
     knowledge_base = create_knowledge_base(qa_app)
     upload_and_index(

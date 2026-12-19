@@ -101,11 +101,11 @@ class DocumentLifecycleService:
             if not document:
                 raise RuntimeError("文档元数据创建失败")
             return document
-        except LifecycleError:
-            self._remove_owned_file(staging_path)
-            raise
         finally:
-            await upload.close()
+            try:
+                self._remove_owned_file(staging_path)
+            finally:
+                await upload.close()
 
     def list_documents(self, knowledge_base_id: str) -> list[dict]:
         self._require_knowledge_base(knowledge_base_id)

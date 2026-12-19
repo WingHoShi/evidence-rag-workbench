@@ -20,7 +20,7 @@ def test_dockerfile_builds_frontend_and_starts_api() -> None:
 def test_compose_uses_persistent_qdrant_and_api_data() -> None:
     compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
 
-    assert "qdrant/qdrant" in compose
+    assert "qdrant/qdrant:v1.20.4" in compose
     assert "m.daocloud.io/docker.io/qdrant/qdrant" in compose
     assert "EVIDENCE_RAG_QDRANT_MODE=server" in compose
     assert "EVIDENCE_RAG_QDRANT_URL=http://qdrant:6333" in compose

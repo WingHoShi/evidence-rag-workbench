@@ -233,6 +233,7 @@ class QdrantChunkIndex(VectorIndex):
         self.settings = settings
         self._client = None
         self.collection_name = collection_name
+        self.revision = 0
 
     @property
     def client(self):
@@ -277,7 +278,11 @@ class QdrantChunkIndex(VectorIndex):
             )
             for chunk, vector in zip(chunks, vectors, strict=True)
         ]
-        self.client.upsert(self.collection_name, points=points, wait=True)
+        try:
+            self.client.upsert(self.collection_name, points=points, wait=True)
+        finally:
+            # 超时也可能已写入，下一次检索必须重新读取。
+            self.revision += 1
 
     def search(self, knowledge_base_id: str, query_vector: list[float], limit: int = 5) -> list[dict]:
         if not self.client.collection_exists(self.collection_name):
@@ -314,20 +319,17 @@ class QdrantChunkIndex(VectorIndex):
                 return chunks
 
     def delete_document_vectors(self, knowledge_base_id: str, version_id: str) -> None:
-        if self.client.collection_exists(self.collection_name):
-            self.client.delete(
-                self.collection_name,
-                points_selector=self._filter("document_version_id", version_id),
-                wait=True,
-            )
+        self._delete_vectors("document_version_id", version_id)
 
     def delete_knowledge_base_vectors(self, knowledge_base_id: str) -> None:
-        if self.client.collection_exists(self.collection_name):
-            self.client.delete(
-                self.collection_name,
-                points_selector=self._filter("knowledge_base_id", knowledge_base_id),
-                wait=True,
-            )
+        self._delete_vectors("knowledge_base_id", knowledge_base_id)
+
+    def _delete_vectors(self, key: str, value: str) -> None:
+        try:
+            if self.client.collection_exists(self.collection_name):
+                self.client.delete(self.collection_name, points_selector=self._filter(key, value), wait=True)
+        finally:
+            self.revision += 1
 
     def _ensure_collection(self, dimension: int) -> None:
         if not self.client.collection_exists(self.collection_name):

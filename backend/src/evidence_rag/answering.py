@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -109,7 +110,8 @@ class GroundedAnswerService:
         top_k: int = 5,
     ) -> AsyncIterator[tuple[str, dict]]:
         started_at = perf_counter()
-        candidates = self.retriever.hybrid_search(
+        candidates = await asyncio.to_thread(
+            self.retriever.hybrid_search,
             knowledge_base_id,
             question,
             top_k + UNTRUSTED_CANDIDATE_BUFFER,

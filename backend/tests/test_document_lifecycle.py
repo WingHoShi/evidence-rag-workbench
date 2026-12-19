@@ -76,6 +76,28 @@ def test_creates_and_lists_knowledge_bases(app) -> None:
     ]
 
 
+def test_interrupted_upload_removes_partial_copy(app) -> None:
+    from io import BytesIO
+
+    from fastapi import UploadFile
+
+    class InterruptedFile(BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError("interrupted")
+            return super().read(size)
+
+    service = app.state.services
+    knowledge_base = create_knowledge_base(app, "中断上传")
+    stream = InterruptedFile(b"abc")
+    file = UploadFile(stream, filename="notes.txt")
+    with pytest.raises(OSError, match="interrupted"):
+        asyncio.run(service.upload_document(knowledge_base["id"], file))
+    assert stream.closed
+    assert not list(service.staging_root.iterdir())
+    assert service.list_documents(knowledge_base["id"]) == []
+
+
 def test_upload_copies_supported_file_and_enqueues_parse_task(app) -> None:
     knowledge_base = create_knowledge_base(app, "个人资料")
 

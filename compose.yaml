@@ -23,7 +23,7 @@ services:
     restart: unless-stopped
 
   qdrant:
-    image: m.daocloud.io/docker.io/qdrant/qdrant:latest
+    image: m.daocloud.io/docker.io/qdrant/qdrant:v1.20.4
     volumes:
       - qdrant_storage:/qdrant/storage
     restart: unless-stopped

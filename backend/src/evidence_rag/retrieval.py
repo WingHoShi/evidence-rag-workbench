@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from threading import Lock
 from typing import Protocol
 
 from rank_bm25 import BM25Okapi
@@ -15,6 +16,8 @@ def tokenize_for_bm25(text: str) -> list[str]:
 
 
 class ChunkListingIndex(Protocol):
+    revision: int
+
     def list_chunks(self, knowledge_base_id: str) -> list[dict]: ...
 
 
@@ -33,6 +36,21 @@ class HybridRetriever:
         self.index = index
         self.rrf_k = rrf_k
         self.min_vector_score = min_vector_score
+        self._cache_lock = Lock()
+        self._cache_key = None
+        self._chunks = []
+        self._bm25 = None
+
+    def _lexical_index(self, knowledge_base_id: str):
+        # 单进程工作台只缓存最近一个库，索引写入后按版本重建。
+        with self._cache_lock:
+            key = (knowledge_base_id, self.index.revision)
+            if key != self._cache_key:
+                chunks = self.index.list_chunks(knowledge_base_id)
+                tokens = [tokenize_for_bm25(chunk["text"]) for chunk in chunks]
+                bm25 = BM25Okapi(tokens) if any(tokens) else None
+                self._chunks, self._bm25, self._cache_key = chunks, bm25, key
+            return self._chunks, self._bm25
 
     def vector_search(self, knowledge_base_id: str, question: str, limit: int = 5) -> list[dict]:
         return self.indexing_service.search(knowledge_base_id, question, limit)
@@ -40,13 +58,11 @@ class HybridRetriever:
     def hybrid_search(self, knowledge_base_id: str, question: str, limit: int = 5) -> list[dict]:
         candidate_limit = max(limit * 4, 20)
         vector_results = self.vector_search(knowledge_base_id, question, candidate_limit)
-        chunks = self.index.list_chunks(knowledge_base_id)
+        chunks, bm25 = self._lexical_index(knowledge_base_id)
         if not chunks:
             return []
 
-        bm25_scores = BM25Okapi([tokenize_for_bm25(chunk["text"]) for chunk in chunks]).get_scores(
-            tokenize_for_bm25(question)
-        )
+        bm25_scores = bm25.get_scores(tokenize_for_bm25(question)) if bm25 else [0.0] * len(chunks)
         bm25_ranked = [
             (chunk, float(score))
             for chunk, score in zip(chunks, bm25_scores, strict=True)

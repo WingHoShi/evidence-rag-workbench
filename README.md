@@ -15,20 +15,20 @@
 
 ## 动态演示
 
-![索引一份开发手册，提问并展开原文，再从历史记录回看引用。](docs/media/demo.gif)
+![提出排课恢复问题，打开引用快照，再从历史记录回查原文。](docs/media/demo.gif)
 
-[查看 MP4 · 18 秒](docs/media/demo.mp4) · 演示使用实际前端、示例数据和模拟接口。
+[查看 MP4 · 16 秒](docs/media/demo.mp4) · 演示使用实际前端、示例数据和模拟接口。
 
-索引一份开发手册，提问并展开原文，再从历史记录回看引用。
+提出排课恢复问题，打开引用快照，再从历史记录回查原文。
 
 ## 问答示例
 
-**“LangGraph 靠什么恢复上次对话？”** 展开回答中的 `[S1]`，就能对照 `checkpoints.md` 的 Threads 小节，核对 `thread_id` 在保存和恢复状态时的作用。
+**“排课节点崩溃后，需要重新收集学生信息吗？”** 打开回答中的 `[S1]`，对照[示例手册](evaluation/controlled_docs/checkpoint_guide.md)。信息收集完成后，Campus Planner 已经保存了检查点，可以用同一个 `thread_id` 恢复排课。
 
 <details>
-<summary>展开完整的 LangGraph 原文引用截图</summary>
+<summary>查看排课工作流的引用快照</summary>
 
-![展开引用 S1，查看 LangGraph 检查点文档中的原文](docs/images/citation-example.png)
+![展开引用 S1，核对 checkpoint_guide.md 中的恢复步骤](docs/images/citation-example.png)
 
 </details>
 
@@ -44,7 +44,7 @@ docker compose ps
 也可以在 Windows PowerShell 中运行 `& '.\Evidence Studio.cmd' -Build`。首次构建完成后，日常双击 `Evidence Studio.cmd` 即可。
 
 1. 打开 <http://127.0.0.1:8000>，新建知识库。上传 [workflow_design.md](evaluation/controlled_docs/workflow_design.md) 并索引。首次索引会从 ModelScope 下载 E5 模型。
-2. 在「设置 → 生成模型」填入兼容 OpenAI 聊天接口的服务地址、模型名和个人 API Key。保存配置无需调用模型，测试连接和问答可能计费。
+2. 在「模型设置」填入兼容 OpenAI 聊天接口的服务地址、模型名和个人 API Key。保存配置无需调用模型，测试连接和问答可能计费。
 3. 试问 **“日历接口返回 5xx 和缺少课程名时，分别该怎么处理？”** 展开引用，检查回答有没有区分短暂故障和用户需要补充的信息。原文写的是**最多尝试三次**，包含首次请求。
 
 <details>

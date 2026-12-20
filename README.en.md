@@ -15,20 +15,20 @@
 
 ## Walkthrough
 
-![Index a guide, ask a question, expand the source and revisit the saved citation.](docs/media/demo.gif)
+![Ask about schedule recovery, inspect the cited passage and reopen it from history.](docs/media/demo.gif)
 
-[Watch MP4 · 18 s](docs/media/demo.mp4) · Recorded with the Chinese UI, sample data and mocked API responses.
+[Watch MP4 · 16 s](docs/media/demo.mp4) · Recorded with the Chinese UI, sample data and mocked API responses.
 
-Index a guide, ask a question, expand the source and revisit the saved citation.
+Ask about schedule recovery, inspect the cited passage and reopen it from history.
 
 ## Example
 
-**“How does LangGraph resume a conversation?”** Expand `[S1]` to read the Threads section of `checkpoints.md` and check how LangGraph uses `thread_id` to save and retrieve state.
+**“If the scheduling node crashes, do we need to collect student information again?”** Open `[S1]` and compare the answer with the [sample guide](evaluation/controlled_docs/checkpoint_guide.md). Campus Planner saves a checkpoint after intake, so it can resume scheduling with the same `thread_id`.
 
 <details>
-<summary>View the full LangGraph citation screenshot</summary>
+<summary>View the citation snapshot for the scheduling workflow</summary>
 
-![An expanded citation with the source passage from the LangGraph documentation](docs/images/citation-example.png)
+![Citation S1 showing the recovery steps in checkpoint_guide.md](docs/images/citation-example.png)
 
 </details>
 
@@ -44,7 +44,7 @@ docker compose ps
 On Windows, you can also run `& '.\Evidence Studio.cmd' -Build` in PowerShell. Double-click `Evidence Studio.cmd` for subsequent launches.
 
 1. Open <http://127.0.0.1:8000>, create a knowledge base, and upload and index [workflow_design.md](evaluation/controlled_docs/workflow_design.md). The first indexing run downloads E5 from ModelScope.
-2. Under **设置 → 生成模型**, enter your OpenAI-compatible chat endpoint, model name and API key. Saving the configuration makes no model call. Connection tests and questions may incur charges.
+2. Under **模型设置**, enter your OpenAI-compatible chat endpoint, model name and API key. Saving the configuration makes no model call. Connection tests and questions may incur charges.
 3. Ask **“How should the calendar tool handle a 5xx response and a missing course name?”** Compare the answer with the source. One failure is transient. The other requires clarification. The limit is three **attempts**, including the initial request.
 
 <details>

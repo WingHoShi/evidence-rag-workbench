@@ -58,11 +58,11 @@ describe('App', () => {
       render(<App />)
       fireEvent.click(screen.getByRole('button', { name: '历史记录' }))
       const session = await screen.findByRole('button', { name: /状态如何保存/ })
-      expect(getComputedStyle(session).color).toBe('rgb(23, 32, 51)')
+      expect(getComputedStyle(session).color).toBe('rgb(49, 48, 46)')
       fireEvent.click(session)
       await waitFor(() => expect(session).toHaveClass('session-active'))
-      expect(getComputedStyle(session).color).toBe('rgb(23, 32, 51)')
-      expect(getComputedStyle(session).backgroundColor).toBe('rgb(237, 245, 255)')
+      expect(getComputedStyle(session).color).toBe('rgb(49, 48, 46)')
+      expect(getComputedStyle(session).backgroundColor).toBe('rgb(241, 240, 238)')
     } finally {
       style.remove()
     }
@@ -111,6 +111,23 @@ describe('App', () => {
 
     expect(await screen.findByText(/\[S1\] state\.md/)).toBeInTheDocument()
     expect(screen.queryByText(/\[S2\] unrelated\.md/)).not.toBeInTheDocument()
+    const prototype = HTMLDialogElement.prototype
+    const saved = Object.getOwnPropertyDescriptors(prototype)
+    try {
+      prototype.showModal = function () { this.open = true }
+      prototype.close = function () { this.open = false }
+      fireEvent.click(screen.getByRole('button', { name: '[S1]' }))
+      expect(screen.getByRole('dialog', { name: '引用快照' })).toHaveTextContent('State persistence stores checkpoints.')
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+      expect(screen.queryByRole('dialog')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /新提问/ }))
+      expect(screen.queryByText(/state\.md/)).toBeNull()
+    } finally {
+      for (const key of ['showModal', 'close'] as const) {
+        if (saved[key]) Object.defineProperty(prototype, key, saved[key])
+        else Reflect.deleteProperty(prototype, key)
+      }
+    }
   })
 
   it('uploads every file selected in the document picker', async () => {

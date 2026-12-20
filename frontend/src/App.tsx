@@ -1,21 +1,71 @@
-import { FormEvent, useEffect, useState } from 'react'
+import { Children, FormEvent, ReactNode, useRef, useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkCjkFriendly from 'remark-cjk-friendly/bidi'
 import { api, ChatMessage, ChatSession, Citation, DocumentItem, IndexStatus, KnowledgeBase, streamAnswer } from './api'
 import './styles.css'
+import { Icon } from './Icon'
 import ModelSettings from './ModelSettings'
 
-type Page = 'workbench' | 'history' | 'settings'
+type Page = 'workbench' | 'history' | 'documents'
 type IndexProgress = { completed: number; total: number; currentFilename?: string; failures: number; active: boolean }
 const statusText: Record<string, string> = { queued: '等待索引', running: '正在索引', ready: '已就绪', completed: '已就绪', failed: '索引失败', not_indexed: '尚未索引' }
 
-function CitationList({ citations }: { citations: Citation[] }) {
-  if (!citations.length) return null
-  return <section className="citations" aria-label="回答引用">{citations.map((citation) => <details key={`${citation.label}-${citation.original_filename}-${citation.locator}`}><summary>[{citation.label}] {citation.original_filename} · {citation.locator || '文档片段'}</summary><blockquote>{citation.quoted_text}</blockquote></details>)}</section>
+function Sheet({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+  return <dialog ref={ref} aria-label={title} onCancel={close}>
+    <header><h2>{title}</h2><button onClick={close} aria-label="关闭">×</button></header>
+    {children}
+  </dialog>
+}
+
+function Answer({ message }: { message: ChatMessage }) {
+  const citations = message.citations
+  const [index, setIndex] = useState<number | null>(null)
+  const current = index === null ? null : citations[index]
+  const annotate = (children: ReactNode) => Children.map(children, child => {
+    if (typeof child !== 'string') return child
+    return child.split(/(\[S\d+\])/g).map((part, i) => {
+      const source = citations.findIndex(item => part === '[' + item.label + ']')
+      return source < 0 ? part : <button className="cite" key={i} onClick={() => setIndex(source)}>{part}</button>
+    })
+  })
+  return <>
+    <div className="message-content">
+      <ReactMarkdown remarkPlugins={[remarkCjkFriendly]} components={{
+        p: ({ children }) => <p>{annotate(children)}</p>,
+        li: ({ children }) => <li>{annotate(children)}</li>,
+      }}>{message.content}</ReactMarkdown>
+    </div>
+    {citations.length > 0 && <section className="citations" aria-label="回答引用">
+    <small>引用来源 · {citations.length}</small>
+    {citations.map((citation, i) => <button key={i} onClick={() => setIndex(i)}>
+      <span>[{citation.label}] {citation.original_filename}</span>
+      <small>{citation.locator || '文档片段'}　›</small>
+    </button>)}
+    {current && index !== null && <Sheet title="引用快照" close={() => setIndex(null)}>
+      <div className="heading">
+        <button disabled={!index} onClick={() => setIndex(index - 1)}>上一条</button>
+        <small>{index + 1} / {citations.length}</small>
+        <button disabled={index === citations.length - 1} onClick={() => setIndex(index + 1)}>下一条</button>
+      </div>
+      <h2>{current.original_filename}</h2>
+      <p>{current.label} · {current.locator || '文档片段'}</p>
+      <h3>回答引用的原文</h3><blockquote>{current.quoted_text}</blockquote>
+    </Sheet>}
+    </section>}
+  </>
 }
 
 function App() {
   const [page, setPage] = useState<Page>('workbench')
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [search, setSearch] = useState('')
   const [modelConfigured, setModelConfigured] = useState<boolean | null>(null)
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([])
   const [selectedId, setSelectedId] = useState('')
@@ -30,6 +80,8 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null)
+  useEffect(() => setSearch(''), [page, selectedId])
+  const currentLibrary = useRef(selectedId)
   const activeKnowledgeBase = knowledgeBases.find((item) => item.id === selectedId)
 
   async function refreshKnowledgeBases(preferredId?: string) {
@@ -40,12 +92,15 @@ function App() {
   }
   async function refreshContent(knowledgeBaseId: string) {
     const [nextDocuments, nextIndex, nextSessions] = await Promise.all([api.listDocuments(knowledgeBaseId), api.indexStatus(knowledgeBaseId), api.listSessions(knowledgeBaseId)])
+    if (currentLibrary.current !== knowledgeBaseId) return
     setDocuments(nextDocuments); setIndexStatus(nextIndex); setSessions(nextSessions)
   }
   useEffect(() => { void refreshKnowledgeBases().catch((error: Error) => setNotice(error.message)) }, [])
   useEffect(() => { void api.getModelConfig().then(value => setModelConfigured(value.configured)).catch(() => setNotice('无法读取模型配置，请到设置页检查。')) }, [])
   useEffect(() => {
-    if (!selectedId) { setDocuments([]); setIndexStatus(null); setSessions([]); setMessages([]); setIndexProgress(null); return }
+    currentLibrary.current = selectedId
+    setDocuments([]); setIndexStatus(null); setSessions([])
+    if (!selectedId) { setMessages([]); setIndexProgress(null); return }
     setIndexProgress(null)
     setActiveSessionId(undefined); setMessages([])
     void refreshContent(selectedId).catch((error: Error) => setNotice(error.message))
@@ -53,7 +108,7 @@ function App() {
 
   async function createKnowledgeBase(event: FormEvent) {
     event.preventDefault()
-    try { setBusy(true); const created = await api.createKnowledgeBase(name); setName(''); await refreshKnowledgeBases(created.id); setNotice(`已创建知识库「${created.name}」`) } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) }
+    try { setBusy(true); const created = await api.createKnowledgeBase(name); setName(''); setCreating(false); setPage('workbench'); await refreshKnowledgeBases(created.id); setNotice(`已创建知识库「${created.name}」`) } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) }
   }
   async function upload(event: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files || [])
@@ -108,7 +163,7 @@ function App() {
         if (event.event === 'delta') answer += event.data.text
         if (event.event === 'done') {
           const citedSources = sources.filter((source) => event.data.citation_labels.includes(source.label))
-          setActiveSessionId(event.data.session_id); setMessages((current) => [...current, { role: 'user', content: askedQuestion, citations: [] }, { role: 'assistant', content: answer, citations: citedSources }]); setQuestion(''); setNotice('回答已保存到本地历史。'); void api.listSessions(selectedId).then(setSessions)
+          setActiveSessionId(event.data.session_id); setMessages((current) => [...current, { role: 'user', content: askedQuestion, citations: [] }, { role: 'assistant', content: answer, citations: citedSources }]); setQuestion(''); setPage('workbench'); setNotice('回答已保存到本地历史。'); void api.listSessions(selectedId).then(items => { if (currentLibrary.current === selectedId) setSessions(items) }).catch(() => setNotice('历史记录刷新失败'))
         }
         if (event.event === 'refusal') setNotice(event.data.reason)
         if (event.event === 'error') setNotice(event.data.message)
@@ -119,15 +174,130 @@ function App() {
   const indexableDocumentIds = documents.filter((document) => document.status === 'queued' || document.status === 'failed').map((document) => document.id)
   const indexProgressText = indexProgress && (indexProgress.active ? `正在索引 ${indexProgress.completed} / ${indexProgress.total}（${Math.round(indexProgress.completed / indexProgress.total * 100)}%）` : `索引完成 ${indexProgress.completed} / ${indexProgress.total}`)
 
-  const messageView = <div className="messages">{messages.length === 0 && <p className="empty-state">索引完成后，在这里提问。引用会保留原始技术文本。</p>}{messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.id || index}-${message.content}`}><span>{message.role === 'user' ? '你' : '助手'}</span>{message.role === 'assistant' ? <div className="message-content"><ReactMarkdown remarkPlugins={[remarkCjkFriendly]}>{message.content}</ReactMarkdown></div> : <p>{message.content}</p>}<CitationList citations={message.citations} /></article>)}</div>
+  const lastAnswer = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (messages.length) lastAnswer.current?.lastElementChild?.previousElementSibling?.scrollIntoView?.({ block: 'start' })
+  }, [messages])
+  const messageView = <div ref={lastAnswer} className="messages">
+    {messages.map((message, index) => <article className={`message ${message.role}`} key={message.id ?? index}>
+      {message.role === 'assistant' ? <Answer message={message} /> : <p>{message.content}</p>}
+    </article>)}
+  </div>
+  const conversation = Boolean(activeSessionId) && (page === 'workbench' || page === 'history')
+  const home = page === 'workbench' && !conversation
+  const matches = (value: string) => value.toLowerCase().includes(search.trim().toLowerCase())
+  const start = () => { setPage('workbench'); setActiveSessionId(undefined); setMessages([]); setNotice(''); setSearch('') }
+  const composer = <form className="question-form" onSubmit={ask}>
+    <textarea rows={home ? 2 : 1} value={question} onChange={event => setQuestion(event.target.value)}
+      placeholder={home ? '输入问题，从知识库中查找答案…' : '继续追问当前知识库…'} aria-label="问题" disabled={!selectedId || busy} />
+    <div className="tools">
+      <Icon name="folder" />
+      <select aria-label="提问范围" disabled={busy || !selectedId} value={selectedId} onChange={event => { start(); setSelectedId(event.target.value) }}>
+        {!selectedId && <option value="">先创建知识库</option>}
+        {knowledgeBases.map(kb => <option key={kb.id} value={kb.id}>{kb.name}</option>)}
+      </select>
+      <small>问答 · 最多 {topK} 个来源</small>
+      <button className="send" aria-label="提问" title="提问" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>
+    </div>
+  </form>
+  const modelGuide = page === 'workbench' && modelConfigured === false && <div className="notice">尚未配置生成模型。你可以先管理文档，或<button className="text-button" onClick={() => setSettingsOpen(true)}>前往设置自己的 API</button>。</div>
+  const sessionList = <ul className="session-list">{sessions.filter(s => home || matches(s.title || '未命名对话')).slice(0, home ? 3 : undefined).map(session =>
+    <li key={session.id}><button disabled={busy} className={session.id === activeSessionId ? 'session-active' : ''} onClick={() => openSession(session.id)}>
+      <Icon name="chat"/><span>{session.title || '未命名对话'}</span><small>{session.message_count} 条消息</small>
+    </button></li>)}</ul>
   return <main className="app-shell">
-    <aside className="sidebar"><div className="brand"><span>Evidence RAG</span><strong>可信知识库工作台</strong></div><nav aria-label="主导航"><button className={page === 'workbench' ? 'nav-active' : ''} onClick={() => setPage('workbench')}>工作台</button><button className={page === 'history' ? 'nav-active' : ''} onClick={() => setPage('history')}>历史记录</button><button className={page === 'settings' ? 'nav-active' : ''} onClick={() => setPage('settings')}>设置</button></nav><section className="knowledge-base-list" aria-label="知识库列表"><p className="section-label">知识库</p>{knowledgeBases.map((item) => <button className={item.id === selectedId ? 'knowledge-base-active' : ''} key={item.id} onClick={() => setSelectedId(item.id)}><span>{item.name}</span><small>{item.document_count} 个文档</small></button>)}</section></aside>
-    <section className="content"><header className="topbar"><div><p className="eyebrow">本地单用户 · 证据优先</p><h1>可信知识库工作台</h1></div>{notice && <p className="notice" role="status">{notice}</p>}</header>
-      {page === 'workbench' && modelConfigured === false && <div className="notice model-config-guide">尚未配置生成模型。你可以先管理文档，或<button className="text-button" onClick={() => setPage('settings')}>前往设置自己的 API</button>。</div>}
-      {page === 'workbench' && <><section className="panel create-panel"><div><h2>{activeKnowledgeBase?.name || '开始创建你的知识库'}</h2><p>文档与索引保存在本机；问答时选中片段会发送给配置的模型服务。</p></div><form onSubmit={createKnowledgeBase}><input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：LangGraph 学习笔记" aria-label="知识库名称"/><button disabled={busy}>新建知识库</button></form></section><div className="workspace-grid"><section className="panel documents-panel"><div className="panel-heading"><div><h2>文档与索引</h2><p>支持 Markdown、TXT、DOCX、可复制文本 PDF。</p></div><span className={`status-chip status-${indexStatus?.status || 'not_indexed'}`}>{statusText[indexStatus?.status || 'not_indexed'] || indexStatus?.status}</span></div><label className="upload-button">上传资料（可多选）<input type="file" accept=".md,.markdown,.txt,.docx,.pdf" multiple onChange={upload} disabled={!selectedId || busy}/></label>{indexableDocumentIds.length > 0 && <button onClick={() => indexDocuments(indexableDocumentIds)} disabled={busy}>全部开始索引（{indexableDocumentIds.length}）</button>}{indexProgress && <section className="index-progress" aria-live="polite"><strong>{indexProgressText}</strong>{indexProgress.currentFilename && <small>当前：{indexProgress.currentFilename}</small>}<progress aria-label="索引进度" value={indexProgress.completed} max={indexProgress.total}/>{indexProgress.failures > 0 && <small className="error-text">失败：{indexProgress.failures} 份</small>}</section>}{!selectedId ? <p className="empty-state">先创建或选择一个知识库。</p> : <ul className="document-list">{documents.map((document) => <li key={document.id}><div><strong>{document.original_filename}</strong><small>{Math.ceil(document.size_bytes / 1024)} KB · {statusText[document.status] || document.status}</small>{document.task.error_message && <small className="error-text">{document.task.error_message}</small>}</div><div className="inline-actions">{document.status !== 'completed' && <button onClick={() => indexDocument(document.id)} disabled={busy}>开始索引</button>}<button className="text-button danger" onClick={() => removeDocument(document.id)} disabled={busy}>删除</button></div></li>)}</ul>}{selectedId && documents.length === 0 && <p className="empty-state">还没有资料。上传后再手动索引。</p>}</section><section className="panel chat-panel"><div className="panel-heading"><div><h2>基于证据问答</h2><p>回答需携带可核验来源；无依据时会拒答。</p></div><span className="model-note">BM25 + RRF</span></div>{messageView}<form className="question-form" onSubmit={ask}><textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="例如：State 如何保存？" aria-label="问题" disabled={!selectedId || busy}/><button disabled={!selectedId || busy || !question.trim()}>提问</button></form></section></div></>}
-      {page === 'history' && <section className="panel history-panel"><div className="panel-heading"><div><h2>历史记录</h2><p>成功问答和引用快照保存在本机 SQLite。</p></div></div>{!selectedId && <p className="empty-state">请选择知识库查看历史。</p>}<div className="history-layout"><ul className="session-list">{sessions.map((session) => <li key={session.id}><button className={session.id === activeSessionId ? 'session-active' : ''} onClick={() => openSession(session.id)}><strong>{session.title || '未命名对话'}</strong><small>{session.message_count} 条消息</small></button></li>)}</ul><div className="history-messages">{activeSessionId ? messageView : <p className="empty-state">选择一条对话查看内容和引用。</p>}</div></div></section>}
-      {page === 'settings' && <section className="panel settings-panel"><h2>设置</h2><ModelSettings onConfigured={() => setModelConfigured(true)} /><label>每次问答使用的来源数<select value={topK} onChange={(event) => updateTopK(Number(event.target.value))}>{[1, 2, 3, 4, 5].map((value) => <option key={value} value={value}>{value} 条</option>)}</select></label><dl><div><dt>Embedding</dt><dd>{indexStatus?.embedding_model || '选择知识库后显示'}</dd></div><div><dt>回答策略</dt><dd>严格依据来源；无可靠证据拒答</dd></div></dl></section>}
+    <aside className="sidebar">
+      <div className="brand"><Icon name="file"/>Evidence Studio</div>
+      <nav aria-label="主导航">
+        <button className={page === 'workbench' ? 'active' : ''} onClick={() => setPage('workbench')}><Icon name="chat"/>检索与问答</button>
+        <button className={page === 'history' ? 'active' : ''} onClick={() => setPage('history')}><Icon name="history"/>历史记录</button>
+        <button className={page === 'documents' ? 'active' : ''} onClick={() => setPage('documents')}><Icon name="file"/>文档与索引</button>
+      </nav>
+      <section aria-label="知识库列表" className="libraries"><h2>知识库</h2>
+        {knowledgeBases.map(kb => <button key={kb.id} disabled={busy} className={kb.id === selectedId ? 'active' : ''}
+          onClick={() => { if (selectedId !== kb.id) { start(); setSelectedId(kb.id) } else setPage('workbench') }}>
+          <Icon name="folder"/><span>{kb.name}</span><small>{kb.document_count}</small>
+        </button>)}
+        <button disabled={busy} aria-label="新建知识库" onClick={() => setCreating(true)}>＋　新建知识库</button>
+      </section>
+      <button className="settings" aria-label="设置" onClick={() => setSettingsOpen(true)}><Icon name="settings"/>模型设置</button>
+    </aside>
+    <section className="content">
+      <header><span>工作空间　 /　 {activeKnowledgeBase?.name || '可信知识库工作台'}</span>
+        {conversation && <button disabled={busy} onClick={start}>＋ 新提问</button>}
+      </header>
+      {notice && <p className="notice" role="status">{notice}</p>}
+      {home && <div className="hub"><h1 aria-label="可信知识库工作台">检索与问答</h1>{composer}
+        <small>问答时，问题和选中片段会发送给配置的模型服务。</small>{modelGuide}</div>}
+      <div className="scroll" key={page + selectedId}>
+        <div className="page">
+          {home && sessions.length > 0 && <section><div className="heading"><h2>最近提问</h2><button onClick={() => setPage('history')}>全部记录 ›</button></div>{sessionList}</section>}
+          {page === 'history' && <section>
+            <h1>历史记录</h1><p>成功问答和引用快照保存在本机 SQLite。</p>
+            <input type="search" aria-label="搜索历史标题" placeholder="搜索历史标题" value={search} onChange={e => setSearch(e.target.value)}/>
+            {!selectedId ? <p>请选择知识库查看历史。</p> : sessionList}
+            {!sessions.some(s => matches(s.title || '未命名对话')) && <p>暂无匹配的对话。</p>}
+          </section>}
+          {conversation && messageView}
+          {(home || page === 'documents') && <section className="documents">
+            {page === 'documents' && <input type="search" aria-label="搜索文档名" placeholder="搜索文档名" value={search} onChange={e => setSearch(e.target.value)}/>}
+            <div className="panel-heading">
+              <div><h2>文档与索引</h2>{!home && <p>支持 Markdown、TXT、DOCX、可复制文本 PDF。</p>}</div>
+              <small>{statusText[indexStatus?.status || 'not_indexed'] || indexStatus?.status}</small>
+              {home && <button onClick={() => setPage('documents')}>管理文档 ›</button>}
+            </div>
+            <div className="inline-actions">
+              <label className="upload-button">上传资料（可多选）
+                <input type="file" accept=".md,.markdown,.txt,.docx,.pdf" multiple onChange={upload} disabled={!selectedId || busy}/>
+              </label>
+              {indexableDocumentIds.length > 0 && <button onClick={() => indexDocuments(indexableDocumentIds)} disabled={busy}>
+                全部开始索引（{indexableDocumentIds.length}）
+              </button>}
+            </div>
+            {indexProgress && <section className="index-progress" aria-live="polite"><strong>{indexProgressText}</strong>{indexProgress.currentFilename && <small>当前：{indexProgress.currentFilename}</small>}<progress aria-label="索引进度" value={indexProgress.completed} max={indexProgress.total}/>{indexProgress.failures > 0 && <small className="error-text">失败：{indexProgress.failures} 份</small>}</section>}
+            {!selectedId ? <p className="empty-state">先创建或选择一个知识库。</p> :
+              <ul className="document-list">{documents.filter(d => home || matches(d.original_filename)).slice(0, home ? 5 : undefined).map(doc =>
+                <li key={doc.id}>
+                  <Icon name="file"/>
+                  <div>
+                    <strong>{doc.original_filename}</strong>
+                    <small>{Math.ceil(doc.size_bytes / 1024)} KB · {statusText[doc.status] || doc.status}</small>
+                    {doc.task.error_message && <small className="error-text">{doc.task.error_message}</small>}
+                  </div>
+                  <div className="inline-actions">
+                    {doc.status !== 'completed' && <button onClick={() => indexDocument(doc.id)} disabled={busy}>开始索引</button>}
+                    {!home && <button className="text-button danger" onClick={() => removeDocument(doc.id)} disabled={busy}>删除</button>}
+                  </div>
+                </li>)}
+              </ul>}
+            {selectedId && !documents.length && <p className="empty-state">还没有资料。上传后再手动索引。</p>}
+            {!home && documents.length > 0 && !documents.some(d => matches(d.original_filename)) && <p>没有匹配的文档。</p>}
+          </section>}
+
+        </div>
+      </div>
+      {conversation && <div className="dock">{composer}{modelGuide}</div>}
     </section>
+    {settingsOpen && <Sheet title="模型设置" close={() => setSettingsOpen(false)}>
+      <section className="settings-panel">
+        <ModelSettings onConfigured={() => setModelConfigured(true)} />
+        <label>每次问答使用的来源数
+          <select value={topK} onChange={event => updateTopK(Number(event.target.value))}>
+            {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value} 条</option>)}
+          </select>
+        </label>
+        <dl>
+          <div><dt>Embedding</dt><dd>{indexStatus?.embedding_model || '选择知识库后显示'}</dd></div>
+          <div><dt>回答策略</dt><dd>严格依据来源；无可靠证据拒答</dd></div>
+        </dl>
+      </section>
+    </Sheet>}
+    {creating && <Sheet title="新建知识库" close={() => setCreating(false)}>
+      <form onSubmit={createKnowledgeBase}><label>知识库名称<input required value={name} onChange={e => setName(e.target.value)} placeholder="例如：LangGraph 学习笔记"/></label>
+        <p>文档与索引保存在本机。</p><button className="primary" disabled={busy || !name.trim()}>创建知识库</button>
+        {notice && <p role="status">{notice}</p>}
+      </form>
+    </Sheet>}
   </main>
 }
 

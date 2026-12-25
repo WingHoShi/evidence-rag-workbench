@@ -34,6 +34,7 @@ export const api = {
   createKnowledgeBase: (name: string) => request<KnowledgeBase>('/api/knowledge-bases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }),
   listDocuments: (knowledgeBaseId: string) => request<DocumentItem[]>(`/api/knowledge-bases/${knowledgeBaseId}/documents`),
   uploadDocument: (knowledgeBaseId: string, file: File) => { const body = new FormData(); body.append('file', file); return request<DocumentItem>(`/api/knowledge-bases/${knowledgeBaseId}/documents`, { method: 'POST', body }) },
+  retryDocument: (knowledgeBaseId: string, documentId: string) => request<DocumentItem>(`/api/knowledge-bases/${knowledgeBaseId}/documents/${documentId}/retry`, { method: 'POST' }),
   indexDocument: (knowledgeBaseId: string, documentId: string) => request<DocumentItem>(`/api/knowledge-bases/${knowledgeBaseId}/documents/${documentId}/index`, { method: 'POST' }),
   deleteDocument: (knowledgeBaseId: string, documentId: string) => request<void>(`/api/knowledge-bases/${knowledgeBaseId}/documents/${documentId}`, { method: 'DELETE' }),
   indexStatus: (knowledgeBaseId: string) => request<IndexStatus>(`/api/knowledge-bases/${knowledgeBaseId}/index-status`),

@@ -468,3 +468,31 @@ def test_chat_rejects_empty_question(qa_app) -> None:
     )
 
     assert response.status_code == 422
+
+
+def test_followup_is_scoped_and_uses_context(qa_app):
+    kb = create_knowledge_base(qa_app)["id"]
+    upload_and_index(qa_app, kb, "a.md", b"State checkpoints")
+    url = f"/api/knowledge-bases/{kb}/chat/stream"
+    first = request(qa_app, "POST", url, json={"question": "State of BLUEBIRD?"})
+    session = sse_events(first)[-1][1]["session_id"]
+    payload = {"session_id": session, "question": "How is it saved?"}
+    other = request(qa_app, "POST", "/api/knowledge-bases", json={"name": "other"}).json()["id"]
+    assert request(qa_app, "POST", url.replace(kb, other), json=payload).status_code == 404
+    assert request(qa_app, "POST", url, json=payload).is_success
+    assert len(qa_app.state.fake_chat_client.messages) == 2
+    assert "BLUEBIRD" in str(qa_app.state.fake_chat_client.messages[-1])
+
+
+def test_interrupted_index_can_be_retried(qa_app):
+    kb = create_knowledge_base(qa_app)["id"]
+    path = f"/api/knowledge-bases/{kb}/documents"
+    doc = request(qa_app, "POST", path, files={"file": ("a.md", b"State")}).json()["id"]
+    db = qa_app.state.services.database
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        states = list(pool.map(lambda _: db.start_indexing(kb, doc)["status"], range(4)))
+    assert sorted(states) == ["not_queued"] * 3 + ["running"]
+    db.recover_interrupted_indexes()
+    assert request(qa_app, "POST", f"{path}/{doc}/retry").is_success
+    assert request(qa_app, "POST", f"{path}/{doc}/index").is_success

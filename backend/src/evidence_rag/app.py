@@ -1,4 +1,5 @@
 import json
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
@@ -36,7 +37,12 @@ def create_app(
 ) -> FastAPI:
     """创建 API 应用；后续路由以此工厂函数挂载，方便隔离测试配置。"""
     active_settings = settings or Settings()
-    app = FastAPI(title="Evidence RAG Workbench API", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.services.database.recover_interrupted_indexes()
+        yield
+
+    app = FastAPI(title="Evidence RAG Workbench API", version="0.1.0", lifespan=lifespan)
     app.state.settings = active_settings
     app.state.model_config_store = ModelConfigStore(active_settings)
     app.include_router(create_model_config_router(app.state.model_config_store))
@@ -150,6 +156,12 @@ def create_app(
         except LifecycleError as error:
             raise lifecycle_error(error) from error
 
+        history = []
+        if payload.session_id is not None:
+            history = app.state.services.database.recent_questions(knowledge_base_id, payload.session_id)
+            if history is None:
+                raise HTTPException(404, "会话不存在或不属于该知识库")
+
         async def events():
             sources: list[dict] = []
             answer = ""
@@ -157,6 +169,7 @@ def create_app(
                 knowledge_base_id,
                 payload.question,
                 top_k=payload.top_k,
+                history=history,
             ):
                 if event == "sources":
                     sources = data["sources"]

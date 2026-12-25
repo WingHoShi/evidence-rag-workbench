@@ -340,6 +340,7 @@ class Database:
     def retry_document(self, knowledge_base_id: str, document_id: str) -> dict | None:
         updated_at = now()
         with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             version = connection.execute(
                 """
                 SELECT v.* FROM document_versions AS v
@@ -389,6 +390,16 @@ class Database:
                 "DELETE FROM knowledge_bases WHERE id = ?", (knowledge_base_id,)
             )
         return result.rowcount == 1
+
+    def recent_questions(self, knowledge_base_id: str, session_id: str) -> list[str] | None:
+        with self.connection() as db:
+            rows = db.execute(
+                """SELECT substr(m.content, 1, 240) FROM chat_messages m
+                   JOIN chat_sessions s ON s.id = m.session_id
+                   WHERE s.knowledge_base_id = ? AND s.id = ? AND m.role = 'user'
+                   ORDER BY m.rowid DESC LIMIT 2""", (knowledge_base_id, session_id)
+            ).fetchall()
+        return [row[0] for row in reversed(rows)] or None
 
     def save_chat_exchange(
         self,
@@ -514,6 +525,18 @@ class Database:
             )
         return messages
 
+    def recover_interrupted_indexes(self) -> None:
+        # 单进程部署，启动时上次遗留的运行中任务已无执行者。
+        with self.connection() as db:
+            timestamp = now()
+            for table in ("document_tasks", "document_versions"):
+                db.execute(
+                    f"UPDATE {table} SET status='failed', error_message=?, updated_at=? WHERE status='running'",
+                    ("索引已中断，请重试", timestamp),
+                )
+            db.execute("UPDATE index_states SET status='failed', updated_at=? WHERE status IN ('indexing','rebuilding')",
+                       (timestamp,))
+
     def start_indexing(self, knowledge_base_id: str, document_id: str) -> dict | None:
         document = self.get_document(knowledge_base_id, document_id)
         if document is None:
@@ -522,13 +545,14 @@ class Database:
             return {"status": "not_queued"}
         updated_at = now()
         with self.connection() as connection:
-            connection.execute(
+            if not connection.execute(
                 """
                 UPDATE document_versions SET status = 'running', updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'queued'
                 """,
                 (updated_at, document["version_id"]),
-            )
+            ).rowcount:
+                return {"status": "not_queued"}
             connection.execute(
                 """
                 UPDATE document_tasks SET status = 'running', updated_at = ?

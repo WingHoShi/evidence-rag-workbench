@@ -124,9 +124,6 @@ function App() {
       setNotice(failures.length ? `已上传 ${uploaded}/${files.length} 个文件；失败：${failures.join('；')}` : `已上传 ${uploaded} 个文件，请开始索引。`)
     } catch (error) { setNotice((error as Error).message) } finally { event.target.value = ''; setBusy(false) }
   }
-  async function indexDocument(documentId: string) {
-    await indexDocuments([documentId])
-  }
   async function indexDocuments(documentIds: string[]) {
     if (!selectedId) return
     const failures: string[] = []
@@ -134,9 +131,14 @@ function App() {
     try {
       setBusy(true); setIndexProgress({ completed: 0, total: documentIds.length, failures: 0, active: true })
       for (const documentId of documentIds) {
-        const currentFilename = documents.find((document) => document.id === documentId)?.original_filename || '文档'
+        const item = documents.find((document) => document.id === documentId)
+        const currentFilename = item?.original_filename || '文档'
         setIndexProgress({ completed: indexed, total: documentIds.length, currentFilename, failures: failures.length, active: true })
-        try { await api.indexDocument(selectedId, documentId); indexed += 1 } catch (error) { failures.push((error as Error).message) }
+        try {
+          if (item?.status === 'failed') await api.retryDocument(selectedId, documentId)
+          await api.indexDocument(selectedId, documentId)
+          indexed += 1
+        } catch (error) { failures.push(currentFilename + '：' + (error as Error).message) }
         setIndexProgress({ completed: indexed, total: documentIds.length, currentFilename, failures: failures.length, active: true })
       }
       await refreshContent(selectedId)
@@ -265,7 +267,7 @@ function App() {
                     {doc.task.error_message && <small className="error-text">{doc.task.error_message}</small>}
                   </div>
                   <div className="inline-actions">
-                    {doc.status !== 'completed' && <button onClick={() => indexDocument(doc.id)} disabled={busy}>开始索引</button>}
+                    {indexableDocumentIds.includes(doc.id) && <button onClick={() => indexDocuments([doc.id])} disabled={busy}>开始索引</button>}
                     {!home && <button className="text-button danger" onClick={() => removeDocument(doc.id)} disabled={busy}>删除</button>}
                   </div>
                 </li>)}

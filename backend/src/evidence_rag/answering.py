@@ -108,12 +108,16 @@ class GroundedAnswerService:
         question: str,
         *,
         top_k: int = 5,
+        history: list[str] | None = None,
     ) -> AsyncIterator[tuple[str, dict]]:
         started_at = perf_counter()
+        # 只对含指代的追问扩展检索，避免独立新问题被旧主题主导。
+        followup = history and re.search(r"它|这个|那个|上面|前面|刚才|上述|其中|第[一二三123]个|\b(it|that|those|they)\b", question, re.I)
+        query = question + " " + history[-1] if followup else question
         candidates = await asyncio.to_thread(
             self.retriever.hybrid_search,
             knowledge_base_id,
-            question,
+            query,
             top_k + UNTRUSTED_CANDIDATE_BUFFER,
         )
         retrieval_ms = (perf_counter() - started_at) * 1000
@@ -138,6 +142,9 @@ class GroundedAnswerService:
 
         sources = self._sources(evidence)
         messages = self._messages(question, evidence)
+        if history:
+            context = "\n".join(history)
+            messages[-1]["content"] = f"最近提问（仅供理解指代，不作为证据）：\n{context}\n\n" + messages[-1]["content"]
         generation_started_at = perf_counter()
         try:
             pieces = [piece async for piece in self.chat_client.stream(messages)]

@@ -7,6 +7,7 @@ const apiMock = vi.hoisted(() => ({
   createKnowledgeBase: vi.fn(),
   listDocuments: vi.fn(),
   uploadDocument: vi.fn(),
+  retryDocument: vi.fn(),
   indexDocument: vi.fn(),
   deleteDocument: vi.fn(),
   indexStatus: vi.fn(),
@@ -163,6 +164,7 @@ describe('App', () => {
 
     await waitFor(() => expect(apiMock.indexDocument).toHaveBeenCalledTimes(2))
     expect(apiMock.indexDocument).toHaveBeenNthCalledWith(1, 'kb-1', 'queued')
+    expect(apiMock.retryDocument).toHaveBeenCalledExactlyOnceWith('kb-1', 'failed')
     expect(apiMock.indexDocument).toHaveBeenNthCalledWith(2, 'kb-1', 'failed')
     expect(apiMock.indexDocument).not.toHaveBeenCalledWith('kb-1', 'completed')
   })

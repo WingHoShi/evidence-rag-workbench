@@ -79,7 +79,7 @@ The 40 controlled cases and 10 LangGraph questions use different corpora. A lega
 
 ## Privacy
 
-- This is a local, single-user app with a Chinese interface. Parsing and embedding run locally. **Your question and selected passages go to your configured model provider.** Keep the app off the public internet and use only documents you may share.
+- This is a local, single-user app with a Chinese interface. Parsing and embedding run locally. **Your configured model provider receives the question, selected passages and up to two earlier questions from this conversation (240 characters each).** Keep the app off the public internet and use only documents you may share.
 - The API key is stored in plaintext in `runtime-config/model.json`. Protect the configuration, logs, snapshots and data volumes.
 - A valid citation label cannot establish that the passage supports every claim. Open the source to verify important conclusions.
 

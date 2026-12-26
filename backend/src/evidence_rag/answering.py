@@ -114,6 +114,7 @@ class GroundedAnswerService:
         # 只对含指代的追问扩展检索，避免独立新问题被旧主题主导。
         followup = history and re.search(r"它|这个|那个|上面|前面|刚才|上述|其中|第[一二三123]个|\b(it|that|those|they)\b", question, re.I)
         query = question + " " + history[-1] if followup else question
+        yield "progress", {"stage": "retrieving", "message": "正在检索知识库"}
         candidates = await asyncio.to_thread(
             self.retriever.hybrid_search,
             knowledge_base_id,
@@ -121,50 +122,63 @@ class GroundedAnswerService:
             top_k + UNTRUSTED_CANDIDATE_BUFFER,
         )
         retrieval_ms = (perf_counter() - started_at) * 1000
-        if not candidates:
-            for event in self._refusal_events(NO_EVIDENCE_REASON, retrieval_ms, started_at):
-                yield event
-            return
-
         evidence = [
             source
             for source in candidates
             if not _contains_untrusted_instruction(source["text"])
         ][:top_k]
+        reliable = bool(evidence and self.retriever.has_reliable_evidence(evidence))
+        sources = self._sources(evidence) if reliable else []
+        yield "progress", {
+            "stage": "retrieved",
+            "message": f"已找到 {len(sources)} 条可用资料片段",
+            "count": len(sources),
+            "count_scope": "通过安全与相关性筛选、可用于本次回答的检索片段数；不是去重后的文档数。",
+        }
         if not evidence:
-            for event in self._refusal_events(UNTRUSTED_SOURCE_REASON, retrieval_ms, started_at):
+            reason = UNTRUSTED_SOURCE_REASON if candidates else NO_EVIDENCE_REASON
+            yield "progress", {"stage": "refused", "message": "没有可安全使用的资料，已停止生成"}
+            for event in self._refusal_events(reason, retrieval_ms, started_at):
                 yield event
             return
-        if not self.retriever.has_reliable_evidence(evidence):
+        if not reliable:
+            yield "progress", {"stage": "refused", "message": "资料未达到相关性要求，已停止生成"}
             for event in self._refusal_events(NO_EVIDENCE_REASON, retrieval_ms, started_at):
                 yield event
             return
 
-        sources = self._sources(evidence)
         messages = self._messages(question, evidence)
         if history:
             context = "\n".join(history)
             messages[-1]["content"] = f"最近提问（仅供理解指代，不作为证据）：\n{context}\n\n" + messages[-1]["content"]
         generation_started_at = perf_counter()
+        yield "progress", {"stage": "generating", "message": "正在生成回答"}
         try:
             pieces = [piece async for piece in self.chat_client.stream(messages)]
         except ModelProviderError:
+            yield "error", {"message": PROVIDER_ERROR_MESSAGE}
+            return
+        except Exception:
             yield "error", {"message": PROVIDER_ERROR_MESSAGE}
             return
         generation_ms = (perf_counter() - generation_started_at) * 1000
 
         answer = "".join(pieces).strip()
         if _is_explicit_refusal(answer):
+            yield "progress", {"stage": "refused", "message": "模型判定现有资料不足，未输出生成草稿"}
             for event in self._refusal_events(NO_EVIDENCE_REASON, retrieval_ms, started_at, generation_ms):
                 yield event
             return
+        yield "progress", {"stage": "validating", "message": "正在校验引用来源"}
         citation_labels = self._validated_citations(answer, sources)
         if citation_labels is None or _contains_untrusted_instruction(answer):
+            yield "progress", {"stage": "validation_failed", "message": "引用校验未通过，已丢弃生成草稿"}
             for event in self._refusal_events(INVALID_CITATION_REASON, retrieval_ms, started_at, generation_ms):
                 yield event
             return
 
         # 先缓冲并校验，再把内容发送给浏览器，避免流式输出后无法撤回无依据结论。
+        yield "progress", {"stage": "validated", "message": "校验完成"}
         yield "sources", {"sources": sources}
         yield "delta", {"text": answer}
         yield "done", {
@@ -182,6 +196,7 @@ class GroundedAnswerService:
         generation_ms: float | None = None,
     ) -> list[tuple[str, dict]]:
         return [
+            ("refusal", {"reason": reason}),
             ("sources", {"sources": []}),
             ("delta", {"text": reason}),
             (

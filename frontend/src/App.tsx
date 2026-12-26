@@ -8,6 +8,7 @@ import ModelSettings from './ModelSettings'
 
 type Page = 'workbench' | 'history' | 'documents'
 type IndexProgress = { completed: number; total: number; currentFilename?: string; failures: number; active: boolean }
+type ChatProgress = { stage: string; message: string; count_scope?: string }
 const statusText: Record<string, string> = { queued: '等待索引', running: '正在索引', ready: '已就绪', completed: '已就绪', failed: '索引失败', not_indexed: '尚未索引' }
 
 function Sheet({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
@@ -78,8 +79,11 @@ function App() {
   const [question, setQuestion] = useState('')
   const [topK, setTopK] = useState(() => Number(localStorage.getItem('evidence-rag-top-k') || 5))
   const [busy, setBusy] = useState(false)
+  const [chatStreaming, setChatStreaming] = useState(false)
+  const [chatProgress, setChatProgress] = useState<ChatProgress[]>([])
   const [notice, setNotice] = useState('')
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null)
+  const chatAbortController = useRef<AbortController | null>(null)
   useEffect(() => setSearch(''), [page, selectedId])
   const currentLibrary = useRef(selectedId)
   const activeKnowledgeBase = knowledgeBases.find((item) => item.id === selectedId)
@@ -158,9 +162,12 @@ function App() {
     event.preventDefault()
     if (!selectedId || !question.trim()) return
     const askedQuestion = question.trim(); let sources: Citation[] = []; let answer = ''
+    const controller = new AbortController()
+    chatAbortController.current = controller
     try {
-      setBusy(true); setNotice('正在检索并校验引用…')
+      setBusy(true); setChatStreaming(true); setChatProgress([]); setNotice('')
       await streamAnswer(selectedId, { question: askedQuestion, top_k: topK, session_id: activeSessionId }, (event) => {
+        if (event.event === 'progress') setChatProgress((current) => [...current, event.data])
         if (event.event === 'sources') sources = event.data.sources
         if (event.event === 'delta') answer += event.data.text
         if (event.event === 'done') {
@@ -168,10 +175,26 @@ function App() {
           setActiveSessionId(event.data.session_id); setMessages((current) => [...current, { role: 'user', content: askedQuestion, citations: [] }, { role: 'assistant', content: answer, citations: citedSources }]); setQuestion(''); setPage('workbench'); setNotice('回答已保存到本地历史。'); void api.listSessions(selectedId).then(items => { if (currentLibrary.current === selectedId) setSessions(items) }).catch(() => setNotice('历史记录刷新失败'))
         }
         if (event.event === 'refusal') setNotice(event.data.reason)
-        if (event.event === 'error') setNotice(event.data.message)
-      })
-    } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) }
+        if (event.event === 'error') {
+          setNotice(event.data.message)
+          setChatProgress((current) => [...current, { stage: 'failed', message: '问答失败，未保存回答' }])
+        }
+      }, controller.signal)
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setChatProgress([{ stage: 'cancelled', message: '已取消本次问答，未保存回答' }])
+        setNotice('本次问答已取消，可以重新提问。')
+      } else {
+        const message = (error as Error).message
+        setChatProgress((current) => [...current, { stage: 'disconnected', message: '连接中断，未保存回答，可重试' }])
+        setNotice(message)
+      }
+    } finally {
+      if (chatAbortController.current === controller) chatAbortController.current = null
+      setChatStreaming(false); setBusy(false)
+    }
   }
+  function cancelChat() { chatAbortController.current?.abort() }
   function updateTopK(value: number) { setTopK(value); localStorage.setItem('evidence-rag-top-k', String(value)) }
   const indexableDocumentIds = documents.filter((document) => document.status === 'queued' || document.status === 'failed').map((document) => document.id)
   const indexProgressText = indexProgress && (indexProgress.active ? `正在索引 ${indexProgress.completed} / ${indexProgress.total}（${Math.round(indexProgress.completed / indexProgress.total * 100)}%）` : `索引完成 ${indexProgress.completed} / ${indexProgress.total}`)
@@ -188,7 +211,7 @@ function App() {
   const conversation = Boolean(activeSessionId) && (page === 'workbench' || page === 'history')
   const home = page === 'workbench' && !conversation
   const matches = (value: string) => value.toLowerCase().includes(search.trim().toLowerCase())
-  const start = () => { setPage('workbench'); setActiveSessionId(undefined); setMessages([]); setNotice(''); setSearch('') }
+  const start = () => { setPage('workbench'); setActiveSessionId(undefined); setMessages([]); setChatProgress([]); setNotice(''); setSearch('') }
   const composer = <form className="question-form" onSubmit={ask}>
     <textarea rows={home ? 2 : 1} value={question} onChange={event => setQuestion(event.target.value)}
       placeholder={home ? '输入问题，从知识库中查找答案…' : '继续追问当前知识库…'} aria-label="问题" disabled={!selectedId || busy} />
@@ -199,7 +222,8 @@ function App() {
         {knowledgeBases.map(kb => <option key={kb.id} value={kb.id}>{kb.name}</option>)}
       </select>
       <small>问答 · 最多 {topK} 个来源</small>
-      <button className="send" aria-label="提问" title="提问" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>
+      {chatStreaming ? <button key="chat-cancel" className="cancel" type="button" onClick={cancelChat}>取消</button> :
+        <button key="chat-submit" className="send" aria-label="提问" title="提问" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>}
     </div>
   </form>
   const modelGuide = page === 'workbench' && modelConfigured === false && <div className="notice">尚未配置生成模型。你可以先管理文档，或<button className="text-button" onClick={() => setSettingsOpen(true)}>前往设置自己的 API</button>。</div>
@@ -229,6 +253,9 @@ function App() {
         {conversation && <button disabled={busy} onClick={start}>＋ 新提问</button>}
       </header>
       {notice && <p className="notice" role="status">{notice}</p>}
+      {chatProgress.length > 0 && <ol className="chat-progress" aria-label="问答进度" aria-live="polite">
+        {chatProgress.map((item, index) => <li key={`${item.stage}-${index}`}><span>{item.message}</span>{item.count_scope && <small>{item.count_scope}</small>}</li>)}
+      </ol>}
       {home && <div className="hub"><h1 aria-label="可信知识库工作台">检索与问答</h1>{composer}
         <small>问答时，问题和选中片段会发送给配置的模型服务。</small>{modelGuide}</div>}
       <div className="scroll" key={page + selectedId}>

@@ -189,7 +189,11 @@ def create_app(
                     data = {**data, "session_id": session_id}
                 yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/knowledge-bases/{knowledge_base_id}/chat-sessions")
     def list_chat_sessions(knowledge_base_id: str) -> list[dict]:

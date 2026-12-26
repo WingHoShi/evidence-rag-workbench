@@ -131,6 +131,96 @@ describe('App', () => {
     }
   })
 
+  it('shows real SSE progress in order with the available snippet count', async () => {
+    configureKnowledgeBase()
+    streamAnswerMock.mockImplementation(async (_knowledgeBaseId, _payload, onEvent) => {
+      onEvent({ event: 'progress', data: { stage: 'retrieving', message: '正在检索知识库' } })
+      onEvent({ event: 'progress', data: { stage: 'retrieved', message: '已找到 2 条可用资料片段', count: 2, count_scope: '通过筛选的片段数，不是去重后的文档数。' } })
+      onEvent({ event: 'progress', data: { stage: 'generating', message: '正在生成回答' } })
+      onEvent({ event: 'progress', data: { stage: 'validating', message: '正在校验引用来源' } })
+      onEvent({ event: 'progress', data: { stage: 'validated', message: '校验完成' } })
+      onEvent({ event: 'sources', data: { sources: [{ label: 'S1', original_filename: 'state.md', locator: null, quoted_text: 'State persistence stores checkpoints.' }] } })
+      onEvent({ event: 'delta', data: { text: 'State is saved as checkpoints. [S1]' } })
+      onEvent({ event: 'done', data: { citation_labels: ['S1'], session_id: 'session-1' } })
+    })
+    render(<App />)
+
+    await askQuestion()
+
+    const progress = screen.getByRole('list', { name: '问答进度' })
+    expect(Array.from(progress.querySelectorAll('li')).map((item) => item.textContent?.split('通过')[0])).toEqual([
+      '正在检索知识库', '已找到 2 条可用资料片段', '正在生成回答', '正在校验引用来源', '校验完成',
+    ])
+    expect(progress).toHaveTextContent('不是去重后的文档数')
+    expect(await screen.findByText(/State is saved as checkpoints/)).toBeInTheDocument()
+  })
+
+  it('cancels without showing buffered draft and allows a clean retry', async () => {
+    configureKnowledgeBase()
+    streamAnswerMock
+      .mockImplementationOnce((_knowledgeBaseId, _payload, onEvent, signal: AbortSignal) => new Promise((_resolve, reject) => {
+        onEvent({ event: 'progress', data: { stage: 'retrieving', message: '正在检索知识库' } })
+        onEvent({ event: 'progress', data: { stage: 'retrieved', message: '已找到 1 条可用资料片段', count: 1, count_scope: '按片段计数。' } })
+        onEvent({ event: 'progress', data: { stage: 'generating', message: '正在生成回答' } })
+        onEvent({ event: 'sources', data: { sources: [{ label: 'S1', original_filename: 'state.md', locator: null, quoted_text: 'State persistence stores checkpoints.' }] } })
+        onEvent({ event: 'delta', data: { text: 'secret draft [S1]' } })
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      }))
+      .mockImplementationOnce(async (_knowledgeBaseId, _payload, onEvent) => {
+        onEvent({ event: 'progress', data: { stage: 'retrieving', message: '正在检索知识库' } })
+        onEvent({ event: 'progress', data: { stage: 'retrieved', message: '已找到 1 条可用资料片段', count: 1, count_scope: '按片段计数。' } })
+        onEvent({ event: 'progress', data: { stage: 'generating', message: '正在生成回答' } })
+        onEvent({ event: 'progress', data: { stage: 'validating', message: '正在校验引用来源' } })
+        onEvent({ event: 'progress', data: { stage: 'validated', message: '校验完成' } })
+        onEvent({ event: 'sources', data: { sources: [{ label: 'S1', original_filename: 'state.md', locator: null, quoted_text: 'State persistence stores checkpoints.' }] } })
+        onEvent({ event: 'delta', data: { text: 'State is saved as checkpoints. [S1]' } })
+        onEvent({ event: 'done', data: { citation_labels: ['S1'], session_id: 'session-2' } })
+      })
+    render(<App />)
+
+    fireEvent.change(await screen.findByRole('textbox', { name: '问题' }), { target: { value: '状态如何保存？' } })
+    fireEvent.click(screen.getByRole('button', { name: '提问' }))
+
+    expect(await screen.findByText('正在生成回答')).toBeInTheDocument()
+    expect(screen.queryByText(/secret draft/)).not.toBeInTheDocument()
+    const cancel = screen.getByRole('button', { name: '取消' })
+    fireEvent.click(cancel)
+    expect(await screen.findByText('本次问答已取消，可以重新提问。')).toBeInTheDocument()
+    expect(screen.queryByText(/secret draft/)).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: '问题' })).toHaveValue('状态如何保存？')
+    expect(screen.getByRole('button', { name: '提问' })).not.toBe(cancel)
+    expect(streamAnswerMock).toHaveBeenCalledTimes(1)
+    expect(document.querySelectorAll('.message')).toHaveLength(0)
+
+    const submit = screen.getByRole('button', { name: '提问' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    fireEvent.click(submit)
+    expect(streamAnswerMock).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(document.querySelector('.message.assistant')?.textContent).toContain('State is saved as checkpoints'))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument())
+    expect(screen.queryByText(/secret draft/)).not.toBeInTheDocument()
+    expect(screen.getByRole('list', { name: '问答进度' })).toHaveTextContent('校验完成')
+  })
+
+  it('clears the active stage and keeps the question available after a server error', async () => {
+    configureKnowledgeBase()
+    streamAnswerMock.mockImplementation(async (_knowledgeBaseId, _payload, onEvent) => {
+      onEvent({ event: 'progress', data: { stage: 'retrieving', message: '正在检索知识库' } })
+      onEvent({ event: 'progress', data: { stage: 'retrieved', message: '已找到 1 条可用资料片段', count: 1, count_scope: '按片段计数。' } })
+      onEvent({ event: 'progress', data: { stage: 'generating', message: '正在生成回答' } })
+      onEvent({ event: 'error', data: { message: '模型服务暂时不可用，请检查本地配置后重试。' } })
+    })
+    render(<App />)
+
+    await askQuestion()
+
+    expect(await screen.findByText('模型服务暂时不可用，请检查本地配置后重试。')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/State is saved/)).not.toBeInTheDocument()
+    expect(screen.getByRole('list', { name: '问答进度' })).toHaveTextContent('问答失败，未保存回答')
+    expect(screen.getByRole('textbox', { name: '问题' })).toHaveValue('状态如何保存？')
+  })
+
   it('uploads every file selected in the document picker', async () => {
     configureKnowledgeBase()
     apiMock.uploadDocument.mockResolvedValue({})

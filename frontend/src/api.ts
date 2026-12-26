@@ -43,14 +43,15 @@ export const api = {
 }
 
 export type StreamEvent =
+  | { event: 'progress'; data: { stage: string; message: string; count?: number; count_scope?: string } }
   | { event: 'sources'; data: { sources: Citation[] } }
   | { event: 'delta'; data: { text: string } }
   | { event: 'done'; data: { citation_labels: string[]; session_id: string } }
   | { event: 'refusal'; data: { reason: string } }
   | { event: 'error'; data: { message: string } }
 
-export async function streamAnswer(knowledgeBaseId: string, payload: { question: string; top_k: number; session_id?: string }, onEvent: (event: StreamEvent) => void) {
-  const response = await fetch(`/api/knowledge-bases/${knowledgeBaseId}/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+export async function streamAnswer(knowledgeBaseId: string, payload: { question: string; top_k: number; session_id?: string }, onEvent: (event: StreamEvent) => void, signal?: AbortSignal) {
+  const response = await fetch(`/api/knowledge-bases/${knowledgeBaseId}/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal })
   if (!response.ok || !response.body) {
     const body = (await response.json().catch(() => ({}))) as ApiError
     throw new Error(body.detail || '问答请求未成功建立')
@@ -58,16 +59,37 @@ export async function streamAnswer(knowledgeBaseId: string, payload: { question:
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  while (true) {
-    const { value, done } = await reader.read()
-    buffer += decoder.decode(value, { stream: !done })
-    const blocks = buffer.split('\n\n')
-    buffer = done ? '' : blocks.pop() || ''
-    for (const block of blocks) {
-      const event = block.match(/^event: (.+)$/m)?.[1]
-      const data = block.match(/^data: (.+)$/m)?.[1]
-      if (event && data) onEvent({ event, data: JSON.parse(data) } as StreamEvent)
+  let terminal = false
+  const dispatch = (block: string) => {
+    let event = 'message'
+    const data: string[] = []
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trimStart()
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
     }
-    if (done) return
+    if (!data.length || event === 'message') return
+    const parsed = { event, data: JSON.parse(data.join('\n')) } as StreamEvent
+    onEvent(parsed)
+    terminal = event === 'done' || event === 'error'
+  }
+  try {
+    while (!terminal) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() || ''
+      for (const block of blocks) {
+        dispatch(block)
+        if (terminal) break
+      }
+      if (done) {
+        if (buffer.trim() && !terminal) dispatch(buffer)
+        buffer = ''
+        break
+      }
+    }
+    if (!terminal) throw new Error('问答连接已中断，请重试。')
+  } finally {
+    await reader.cancel().catch(() => undefined)
   }
 }

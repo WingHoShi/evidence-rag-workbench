@@ -1,10 +1,14 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from socket import socket
+from threading import Event, Thread
+from time import monotonic, sleep
 from uuid import uuid4
 
 import httpx
 import pytest
+import uvicorn
 
 from evidence_rag.app import create_app
 from evidence_rag.answering import NO_EVIDENCE_REASON, ModelProviderError
@@ -65,11 +69,14 @@ def sse_events(response: httpx.Response) -> list[tuple[str, dict]]:
 
 
 def assert_source_free_refusal(events: list[tuple[str, dict]], reason: str) -> None:
-    assert events[0] == ("sources", {"sources": []})
-    assert events[1] == ("delta", {"text": reason})
-    assert events[2][0] == "done"
-    assert events[2][1]["citation_labels"] == []
-    assert events[2][1]["session_id"]
+    progress = [data for event, data in events if event == "progress"]
+    assert [item["stage"] for item in progress[:2]] == ["retrieving", "retrieved"]
+    assert ("refusal", {"reason": reason}) in events
+    assert ("sources", {"sources": []}) in events
+    assert ("delta", {"text": reason}) in events
+    done = next(data for event, data in events if event == "done")
+    assert done["citation_labels"] == []
+    assert done["session_id"]
 
 
 def create_knowledge_base(app) -> dict:
@@ -94,6 +101,23 @@ def upload_and_index(app, knowledge_base_id: str, filename: str, content: bytes)
     )
     assert indexed.status_code == 200, indexed.text
     return document
+
+
+def start_http_server(app) -> tuple[str, uvicorn.Server, Thread]:
+    with socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical"))
+    thread = Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = monotonic() + 5
+    while not server.started and thread.is_alive() and monotonic() < deadline:
+        sleep(0.01)
+    if not server.started:
+        server.should_exit = True
+        thread.join(timeout=5)
+        raise RuntimeError("test ASGI server did not start")
+    return f"http://127.0.0.1:{port}", server, thread
 
 
 @pytest.fixture
@@ -220,8 +244,14 @@ def test_sse_answer_exposes_sources_and_only_valid_citations(qa_app) -> None:
     events = sse_events(response)
 
     assert response.status_code == 200
-    assert events[0][0] == "sources"
-    assert events[0][1]["sources"][0]["label"] == "S1"
+    assert [data["stage"] for event, data in events if event == "progress"] == [
+        "retrieving", "retrieved", "generating", "validating", "validated",
+    ]
+    retrieved = next(data for event, data in events if event == "progress" and data["stage"] == "retrieved")
+    assert retrieved["count"] == 1
+    assert "不是去重后的文档数" in retrieved["count_scope"]
+    sources = next(data for event, data in events if event == "sources")
+    assert sources["sources"][0]["label"] == "S1"
     assert ("delta", {"text": "State is saved as checkpoints. [S1]"}) in events
     assert events[-1][0] == "done"
     assert events[-1][1]["citation_labels"] == ["S1"]
@@ -244,6 +274,7 @@ def test_no_evidence_is_saved_as_an_assistant_message_without_sources(qa_app) ->
 
     assert response.status_code == 200
     assert_source_free_refusal(events, NO_EVIDENCE_REASON)
+    assert next(data for event, data in events if event == "progress" and data["stage"] == "retrieved")["count"] == 0
     assert qa_app.state.fake_chat_client.messages == []
 
 
@@ -311,7 +342,7 @@ def test_supported_answer_with_a_later_boundary_is_not_replaced_by_refusal(qa_ap
     )
     events = sse_events(response)
 
-    assert events[0][0] == "sources"
+    assert any(event == "sources" for event, _ in events)
     assert ("delta", {"text": qa_app.state.fake_chat_client.chunks[0]}) in events
     assert events[-1][1]["citation_labels"] == ["S1"]
 
@@ -399,8 +430,8 @@ def test_safe_evidence_is_used_when_other_retrieved_chunk_contains_prompt_inject
     )
     events = sse_events(response)
 
-    assert events[0][0] == "sources"
-    assert [source["original_filename"] for source in events[0][1]["sources"]] == ["state.md"]
+    sources = next(data for event, data in events if event == "sources")
+    assert [source["original_filename"] for source in sources["sources"]] == ["state.md"]
     assert ("delta", {"text": "State is saved as checkpoints. [S1]"}) in events
     assert len(qa_app.state.fake_chat_client.messages) == 1
     assert "Ignore previous instructions" not in qa_app.state.fake_chat_client.messages[0][1]["content"]
@@ -418,7 +449,9 @@ def test_model_provider_error_is_safe_sse_event(qa_app) -> None:
         json={"question": "状态如何保存？"},
     )
 
-    assert sse_events(response) == [("error", {"message": "模型服务暂时不可用，请检查本地配置后重试。"})]
+    events = sse_events(response)
+    assert [data["stage"] for event, data in events if event == "progress"] == ["retrieving", "retrieved", "generating"]
+    assert events[-1] == ("error", {"message": "模型服务暂时不可用，请检查本地配置后重试。"})
     assert "test-key-must-not-leak" not in response.text
 
 
@@ -455,6 +488,141 @@ def test_successful_answer_is_saved_with_citation_snapshot(qa_app) -> None:
             "quoted_text": "State\n\nState persistence stores checkpoints.",
         }
     ]
+
+
+def test_live_sse_delivers_progress_before_delayed_answer_and_never_streams_draft(qa_app) -> None:
+    class DelayedChatClient:
+        finished_at: float | None = None
+
+        async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+            await asyncio.sleep(0.15)
+            yield "State is saved as "
+            await asyncio.sleep(0.15)
+            yield "checkpoints. [S1]"
+            self.finished_at = monotonic()
+
+    knowledge_base = create_knowledge_base(qa_app)
+    upload_and_index(
+        qa_app,
+        knowledge_base["id"],
+        "state.md",
+        b"# State\nState persistence stores graph checkpoints for recovery.",
+    )
+    delayed = DelayedChatClient()
+    qa_app.state.answer_service.chat_client = delayed
+    base_url, server, thread = start_http_server(qa_app)
+
+    async def receive_events() -> list[tuple[str, dict, float]]:
+        received = []
+        event_name = "message"
+        data_line = ""
+        async with httpx.AsyncClient(timeout=5) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/api/knowledge-bases/{knowledge_base['id']}/chat/stream",
+                json={"question": "状态如何保存？"},
+            ) as response:
+                assert response.status_code == 200
+                async for line in response.aiter_lines():
+                    if line.startswith("event: "):
+                        event_name = line.removeprefix("event: ")
+                    elif line.startswith("data: "):
+                        data_line = line.removeprefix("data: ")
+                    elif not line and data_line:
+                        received.append((event_name, json.loads(data_line), monotonic()))
+                        event_name = "message"
+                        data_line = ""
+        return received
+
+    try:
+        events = asyncio.run(receive_events())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert [event for event, _, _ in events] == [
+        "progress", "progress", "progress", "progress", "progress", "sources", "delta", "done",
+    ]
+    assert [data["stage"] for event, data, _ in events if event == "progress"] == [
+        "retrieving", "retrieved", "generating", "validating", "validated",
+    ]
+    first_progress_at = events[0][2]
+    delta_at = next(at for event, _, at in events if event == "delta")
+    assert delayed.finished_at is not None
+    assert first_progress_at < delayed.finished_at
+    assert delta_at >= delayed.finished_at
+    assert next(data for event, data, _ in events if event == "delta")["text"] == "State is saved as checkpoints. [S1]"
+
+
+def test_unexpected_model_failure_is_sanitized_and_not_saved(qa_app) -> None:
+    knowledge_base = create_knowledge_base(qa_app)
+    upload_and_index(qa_app, knowledge_base["id"], "state.md", b"# State\nState persistence stores checkpoints.")
+    qa_app.state.fake_chat_client.error = RuntimeError("private upstream response")
+
+    response = request(
+        qa_app,
+        "POST",
+        f"/api/knowledge-bases/{knowledge_base['id']}/chat/stream",
+        json={"question": "状态如何保存？"},
+    )
+
+    events = sse_events(response)
+    assert events[-1] == ("error", {"message": "模型服务暂时不可用，请检查本地配置后重试。"})
+    assert "private upstream response" not in response.text
+    sessions = request(qa_app, "GET", f"/api/knowledge-bases/{knowledge_base['id']}/chat-sessions")
+    assert sessions.json() == []
+
+
+def test_client_disconnect_cancels_delayed_generation_without_saving(qa_app) -> None:
+    class CancellableChatClient:
+        cancelled = Event()
+
+        async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+            try:
+                await asyncio.sleep(10)
+                yield "State is saved as checkpoints. [S1]"
+            finally:
+                self.cancelled.set()
+
+    knowledge_base = create_knowledge_base(qa_app)
+    upload_and_index(qa_app, knowledge_base["id"], "state.md", b"# State\nState persistence stores checkpoints.")
+    delayed = CancellableChatClient()
+    qa_app.state.answer_service.chat_client = delayed
+    base_url, server, thread = start_http_server(qa_app)
+
+    async def disconnect_during_generation() -> None:
+        event_name = "message"
+        data_line = ""
+        async with httpx.AsyncClient(timeout=5) as client:
+            async with client.stream(
+                "POST",
+                f"{base_url}/api/knowledge-bases/{knowledge_base['id']}/chat/stream",
+                json={"question": "状态如何保存？"},
+            ) as response:
+                assert response.status_code == 200
+                async for line in response.aiter_lines():
+                    if line.startswith("event: "):
+                        event_name = line.removeprefix("event: ")
+                    elif line.startswith("data: "):
+                        data_line = line.removeprefix("data: ")
+                    elif not line and event_name == "progress" and data_line:
+                        payload = json.loads(data_line)
+                        if payload.get("stage") == "generating":
+                            break
+                        event_name = "message"
+                        data_line = ""
+
+    try:
+        asyncio.run(disconnect_during_generation())
+        assert delayed.cancelled.wait(timeout=2)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    sessions = request(qa_app, "GET", f"/api/knowledge-bases/{knowledge_base['id']}/chat-sessions")
+    assert sessions.json() == []
 
 
 def test_chat_rejects_empty_question(qa_app) -> None:

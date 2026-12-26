@@ -54,4 +54,37 @@ def test_retrieval_evaluator_excludes_refusal_cases_from_recall() -> None:
 
     report = evaluate_retrieval(cases, retrieved, {"hit": 10.0, "miss": 20.0, "refusal": 30.0})
 
-    assert report == {"case_count": 3, "answerable_case_count": 2, "recall_at_5": 0.5, "average_retrieval_ms": 20.0}
+    assert report["case_count"] == 3
+    assert report["answerable_case_count"] == 2
+    assert report["recall_at_5"] == 0.5
+    assert report["document_hit_rate_at_5"] == 0.5
+    assert report["mean_document_recall_at_5"] == 0.5
+    assert report["average_retrieval_ms"] == 20.0
+    assert report["p50_retrieval_ms"] == 20.0
+    assert report["p95_retrieval_ms"] == 30.0
+
+
+def test_evaluator_reports_multi_document_ranking_and_answerability_errors() -> None:
+    cases = [
+        GoldCase("multi", "q1", ("a.md", "b.md"), False),
+        GoldCase("miss", "q2", ("b.md",), False),
+        GoldCase("unknown", "q3", (), True),
+    ]
+    observations = [
+        EvaluationObservation("multi", ("x.md", "a.md"), (), "answered", 10.0, 5.0, 20.0),
+        EvaluationObservation("miss", ("x.md",), (), "refused", 20.0, None, 25.0),
+        EvaluationObservation("unknown", ("x.md",), (), "answered", 30.0, 7.0, 40.0),
+    ]
+
+    report = evaluate(cases, observations)
+
+    assert report["document_hit_rate_at_5"] == 0.5
+    assert report["mean_document_recall_at_5"] == 0.25
+    assert report["mrr_at_5"] == 0.25
+    assert report["false_accept_count"] == 1
+    assert report["false_refusal_count"] == 1
+    assert report["false_accept_rate"] == 1.0
+    assert report["false_refusal_rate"] == 0.5
+    assert report["refusal_accuracy"] == 1 / 3
+    assert report["p50_retrieval_ms"] == 20.0
+    assert report["p95_total_ms"] == 40.0

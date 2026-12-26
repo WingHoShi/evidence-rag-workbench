@@ -32,6 +32,7 @@ def test_observation_from_answered_sse_events_keeps_documents_and_timings() -> N
     assert observation.outcome == "answered"
     assert observation.retrieval_ms == 18.5
     assert observation.generation_ms == 920.0
+    assert observation.total_ms == 941.2
     assert row["total_ms"] == 941.2
     assert row["answer"] == "A checkpoint stores state. [S1]"
 
@@ -57,4 +58,5 @@ def test_observation_from_refusal_sse_events_uses_empty_citations_and_no_generat
     assert observation.retrieved_documents == ()
     assert observation.cited_documents == ()
     assert observation.generation_ms is None
+    assert observation.total_ms == 13.0
     assert row["total_ms"] == 13.0

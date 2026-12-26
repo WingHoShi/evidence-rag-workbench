@@ -16,6 +16,7 @@ from evidence_rag.answering import GroundedAnswerService, OpenAICompatibleChatCl
 from evidence_rag.evaluation import EvaluationObservation, evaluate, evaluate_retrieval, load_gold_cases
 from evidence_rag.indexing import DocumentIndexingService, MultilingualE5EmbeddingEngine, QdrantChunkIndex
 from evidence_rag.lifecycle import DocumentLifecycleService
+from evidence_rag.live_evaluation import observation_from_events
 from evidence_rag.retrieval import HybridRetriever
 from evidence_rag.settings import Settings
 
@@ -80,6 +81,7 @@ def main() -> None:
     with evaluation_workspace() as (settings, knowledge_base_id, retriever):
         vector_rows: list[dict] = []
         hybrid_rows: list[dict] = []
+        generation_observations: list[EvaluationObservation] = []
         answer_service = GroundedAnswerService(retriever, OpenAICompatibleChatClient(settings)) if args.with_generation else None
         for case in cases:
             start = time.perf_counter()
@@ -91,12 +93,12 @@ def main() -> None:
             vector_rows.append({"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in vector], "retrieval_ms": vector_ms})
             row = {"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in hybrid], "retrieval_ms": hybrid_ms}
             if answer_service:
-                generation_start = time.perf_counter()
                 events = asyncio.run(collect_events(answer_service, knowledge_base_id, case.question))
-                row["generation_ms"] = (time.perf_counter() - generation_start) * 1000
-                row["outcome"] = "refused" if events and events[0][0] == "refusal" else "answered"
-                sources = next((event[1]["sources"] for event in events if event[0] == "sources"), [])
-                row["cited_documents"] = [source["original_filename"] for source in sources]
+                observation, answer_row = observation_from_events(case.id, events)
+                # Use the service's verified citation labels and timing boundaries.
+                # It may filter untrusted evidence or refuse after inspecting candidates.
+                row.update(answer_row)
+                generation_observations.append(observation)
             hybrid_rows.append(row)
         write_jsonl(args.output_dir / "vector-observations.jsonl", vector_rows)
         write_jsonl(args.output_dir / "hybrid-observations.jsonl", hybrid_rows)
@@ -117,10 +119,7 @@ def main() -> None:
             json.dumps(hybrid_retrieval_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         if answer_service:
-            observations = [EvaluationObservation(
-                case_id=row["case_id"], retrieved_documents=tuple(row["retrieved_documents"]), cited_documents=tuple(row["cited_documents"]), outcome=row["outcome"], retrieval_ms=row["retrieval_ms"], generation_ms=row["generation_ms"]
-            ) for row in hybrid_rows]
-            report = evaluate(cases, observations)
+            report = evaluate(cases, generation_observations)
             (args.output_dir / "hybrid-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:

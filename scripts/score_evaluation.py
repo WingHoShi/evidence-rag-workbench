@@ -23,6 +23,7 @@ def load_observations(path: Path) -> list[EvaluationObservation]:
             outcome=item["outcome"],
             retrieval_ms=float(item["retrieval_ms"]),
             generation_ms=float(item["generation_ms"]) if item.get("generation_ms") is not None else None,
+            total_ms=float(item["total_ms"]) if item.get("total_ms") is not None else None,
         ))
     return observations
 

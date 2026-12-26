@@ -30,6 +30,7 @@ def observation_from_events(
         outcome="answered" if citation_labels else "refused",
         retrieval_ms=float(done["retrieval_ms"]),
         generation_ms=float(generation_ms) if generation_ms is not None else None,
+        total_ms=float(done["total_ms"]),
     )
     return observation, {
         "case_id": case_id,

@@ -75,7 +75,7 @@ export async function streamAnswer(knowledgeBaseId: string, payload: { question:
   try {
     while (!terminal) {
       const { value, done } = await reader.read()
-      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+      buffer = (buffer + decoder.decode(value, { stream: !done })).replace(/\r\n/g, '\n')
       const blocks = buffer.split('\n\n')
       buffer = blocks.pop() || ''
       for (const block of blocks) {

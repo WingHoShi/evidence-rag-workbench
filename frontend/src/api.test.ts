@@ -9,7 +9,8 @@ describe('streamAnswer', () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode('event: progress\r\ndata: {"stage":"retr'))
-        controller.enqueue(encoder.encode('ieving","message":"正在检索知识库"}\r\n\r\nevent: done\r\ndata: {"citation_labels":[],"session_id":"session-1"}\r\n\r\n'))
+        controller.enqueue(encoder.encode('ieving","message":"正在检索知识库"}\r\n\r'))
+        controller.enqueue(encoder.encode('\nevent: done\r\ndata: {"citation_labels":[],"session_id":"session-1"}\r\n\r\n'))
         controller.close()
       },
     })

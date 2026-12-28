@@ -39,6 +39,19 @@ async function askQuestion() {
 describe('App', () => {
   afterEach(() => vi.clearAllMocks())
 
+  it('keeps an oversized question editable without starting a stream', async () => {
+    configureKnowledgeBase()
+    render(<App />)
+    const input = await screen.findByRole('textbox', { name: '问题' })
+    await waitFor(() => expect(input).toBeEnabled())
+    const draft = '问'.repeat(4001)
+    fireEvent.change(input, { target: { value: draft } })
+    fireEvent.click(screen.getByRole('button', { name: '提问' }))
+    expect(await screen.findByText(/问题不能超过 4000/)).toBeInTheDocument()
+    expect(input).toHaveValue(draft)
+    expect(streamAnswerMock).not.toHaveBeenCalled()
+  })
+
   it('shows the ready index status in Chinese', async () => {
     configureKnowledgeBase()
     apiMock.indexStatus.mockResolvedValue({ status: 'ready', embedding_model: 'fake-e5', last_indexed_at: null })

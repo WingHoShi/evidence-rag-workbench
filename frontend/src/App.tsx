@@ -162,6 +162,10 @@ function App() {
     event.preventDefault()
     if (!selectedId || !question.trim()) return
     const askedQuestion = question.trim(); let sources: Citation[] = []; let answer = ''
+    if ([...askedQuestion].length > 4000) {
+      setNotice('问题不能超过 4000 个字符，请精简后再提问。')
+      return
+    }
     const controller = new AbortController()
     chatAbortController.current = controller
     try {

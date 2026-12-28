@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS index_states (
 CREATE INDEX IF NOT EXISTS idx_documents_knowledge_base ON documents(knowledge_base_id);
 CREATE INDEX IF NOT EXISTS idx_versions_document ON document_versions(document_id, version_number);
 CREATE INDEX IF NOT EXISTS idx_tasks_version ON document_tasks(document_version_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_library ON chat_sessions(knowledge_base_id);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id);
+CREATE INDEX IF NOT EXISTS idx_citations_message ON citation_snapshots(message_id);
 """
 
 

@@ -151,6 +151,8 @@ def create_app(
 
     @app.post("/api/knowledge-bases/{knowledge_base_id}/chat/stream")
     async def stream_answer(knowledge_base_id: str, payload: ChatQuestion) -> StreamingResponse:
+        if not payload.question.strip():
+            raise HTTPException(422, "问题不能为空")
         try:
             app.state.services._require_knowledge_base(knowledge_base_id)
         except LifecycleError as error:

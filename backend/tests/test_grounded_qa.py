@@ -141,6 +141,14 @@ def qa_app(tmp_path):
     return app
 
 
+def test_blank_question_is_rejected_before_streaming(qa_app):
+    kb = create_knowledge_base(qa_app)["id"]
+    response = request(qa_app, "POST", f"/api/knowledge-bases/{kb}/chat/stream", json={"question": " \t\n　"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == "问题不能为空"
+    assert qa_app.state.services.database.list_chat_sessions(kb) == []
+
+
 def test_bm25_cache_tracks_index_changes(qa_app, monkeypatch):
     kb = create_knowledge_base(qa_app)["id"]
     retriever = qa_app.state.retriever

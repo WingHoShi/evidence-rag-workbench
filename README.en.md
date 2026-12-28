@@ -1,6 +1,6 @@
 <div align="center">
 
-![Evidence Studio](docs/media/banner.png)
+# Evidence Studio
 
 **Search your documents and inspect the source behind each citation.**
 
@@ -15,11 +15,11 @@
 
 ## Walkthrough
 
-![Ask about schedule recovery, inspect the cited passage and reopen it from history.](docs/media/demo.gif)
+Can scheduling resume from a checkpoint after a crash? Follow the citation to the source, then reopen the saved passage from your chat history.
 
-[Watch MP4 · 16 s](docs/media/demo.mp4) · Recorded with the Chinese UI, sample data and mocked API responses.
+[![Watch the 32-second Evidence Studio demo](docs/media/intro.webp)](docs/media/intro.mp4?raw=true)
 
-Ask about schedule recovery, inspect the cited passage and reopen it from history.
+[Watch the demo · 32 s · 1080p](docs/media/intro.mp4?raw=true) · Chinese UI and captions, sample data and simulated API responses.
 
 ## Example
 

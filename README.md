@@ -1,6 +1,6 @@
 <div align="center">
 
-![Evidence Studio](docs/media/banner.png)
+# Evidence Studio
 
 **本地 RAG 知识库 · 从回答中的引用回到原文，随时查看历史快照。**
 
@@ -15,11 +15,11 @@
 
 ## 动态演示
 
-![提出排课恢复问题，打开引用快照，再从历史记录回查原文。](docs/media/demo.gif)
+排课中断后，如何从检查点恢复？从回答打开引用，再从历史记录核对当时的原文。
 
-[查看 MP4 · 16 秒](docs/media/demo.mp4) · 演示使用实际前端、示例数据和模拟接口。
+[![观看 Evidence Studio 产品演示，时长 32 秒](docs/media/intro.webp)](docs/media/intro.mp4?raw=true)
 
-提出排课恢复问题，打开引用快照，再从历史记录回查原文。
+[观看演示 · 32 秒 · 1080p](docs/media/intro.mp4?raw=true)　·　使用实际前端、示例数据和模拟接口。
 
 ## 问答示例
 

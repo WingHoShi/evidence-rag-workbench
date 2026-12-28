@@ -9,6 +9,7 @@ import json
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,8 +25,8 @@ from evidence_rag.settings import Settings
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def collect_events(answer_service: GroundedAnswerService, knowledge_base_id: str, question: str) -> list[tuple[str, dict]]:
-    return [event async for event in answer_service.stream_events(knowledge_base_id, question)]
+async def collect_events(answer_service: GroundedAnswerService, knowledge_base_id: str, question: str, candidates: list[dict]) -> list[tuple[str, dict]]:
+    return [event async for event in answer_service.stream_events(knowledge_base_id, question, candidates=candidates)]
 
 
 def build_services(work_dir: Path):
@@ -85,20 +86,25 @@ def main() -> None:
         answer_service = GroundedAnswerService(retriever, OpenAICompatibleChatClient(settings)) if args.with_generation else None
         for case in cases:
             start = time.perf_counter()
-            vector = retriever.vector_search(knowledge_base_id, case.question, 5)
+            query_vector = retriever.indexing_service.embedding_engine.embed_queries([case.question])[0]
+            embedding_ms = (time.perf_counter() - start) * 1000
+            start = time.perf_counter()
+            vector = retriever.vector_search(knowledge_base_id, case.question, 5, query_vector=query_vector)
             vector_ms = (time.perf_counter() - start) * 1000
             start = time.perf_counter()
-            hybrid = retriever.hybrid_search(knowledge_base_id, case.question, 5)
+            hybrid = retriever.hybrid_search(knowledge_base_id, case.question, 8, query_vector=query_vector)
             hybrid_ms = (time.perf_counter() - start) * 1000
-            vector_rows.append({"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in vector], "retrieval_ms": vector_ms})
-            row = {"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in hybrid], "retrieval_ms": hybrid_ms}
+            vector_rows.append({"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in vector], "retrieval_ms": vector_ms, "embedding_ms": embedding_ms})
+            row = {"case_id": case.id, "retrieved_documents": [item["original_filename"] for item in hybrid[:5]], "retrieval_ms": hybrid_ms, "embedding_ms": embedding_ms}
             if answer_service:
-                events = asyncio.run(collect_events(answer_service, knowledge_base_id, case.question))
+                events = asyncio.run(collect_events(answer_service, knowledge_base_id, case.question, hybrid))
                 observation, answer_row = observation_from_events(case.id, events)
                 # Use the service's verified citation labels and timing boundaries.
                 # It may filter untrusted evidence or refuse after inspecting candidates.
+                answer_row.pop("retrieved_documents")
+                answer_row.pop("retrieval_ms")
                 row.update(answer_row)
-                generation_observations.append(observation)
+                generation_observations.append(replace(observation, retrieved_documents=tuple(row["retrieved_documents"]), retrieval_ms=hybrid_ms, total_ms=observation.total_ms + hybrid_ms + embedding_ms))
             hybrid_rows.append(row)
         write_jsonl(args.output_dir / "vector-observations.jsonl", vector_rows)
         write_jsonl(args.output_dir / "hybrid-observations.jsonl", hybrid_rows)

@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS citation_snapshots (
     message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
     document_version_id TEXT REFERENCES document_versions(id) ON DELETE SET NULL,
     chunk_id TEXT,
+    original_filename TEXT,
     label TEXT NOT NULL,
     locator TEXT,
     quoted_text TEXT NOT NULL,
@@ -104,6 +105,12 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as connection:
             connection.executescript(SCHEMA)
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(citation_snapshots)")}
+            if "original_filename" not in columns:
+                connection.execute("ALTER TABLE citation_snapshots ADD COLUMN original_filename TEXT")
+            connection.execute("""UPDATE citation_snapshots SET original_filename = (
+                SELECT original_filename FROM document_versions WHERE id = citation_snapshots.document_version_id
+            ) WHERE original_filename IS NULL""")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -299,44 +306,6 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def mark_latest_task_failed(self, document_id: str, error_message: str) -> bool:
-        updated_at = now()
-        with self.connection() as connection:
-            version = connection.execute(
-                """
-                SELECT id FROM document_versions
-                WHERE document_id = ? ORDER BY version_number DESC LIMIT 1
-                """,
-                (document_id,),
-            ).fetchone()
-            if version is None:
-                return False
-            task = connection.execute(
-                """
-                SELECT id FROM document_tasks
-                WHERE document_version_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
-                """,
-                (version["id"],),
-            ).fetchone()
-            connection.execute(
-                """
-                UPDATE document_versions
-                SET status = 'failed', error_message = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (error_message, updated_at, version["id"]),
-            )
-            if task:
-                connection.execute(
-                    """
-                    UPDATE document_tasks
-                    SET status = 'failed', error_message = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (error_message, updated_at, task["id"]),
-                )
-        return True
-
     def retry_document(self, knowledge_base_id: str, document_id: str) -> dict | None:
         updated_at = now()
         with self.connection() as connection:
@@ -451,15 +420,16 @@ class Database:
                 connection.execute(
                     """
                     INSERT INTO citation_snapshots (
-                        id, message_id, document_version_id, chunk_id, label, locator,
+                        id, message_id, document_version_id, chunk_id, original_filename, label, locator,
                         quoted_text, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(uuid4()),
                         answer_message_id,
                         citation.get("document_version_id"),
                         citation.get("chunk_id"),
+                        citation.get("original_filename"),
                         citation["label"],
                         citation.get("locator"),
                         citation["quoted_text"],
@@ -504,7 +474,7 @@ class Database:
             message_by_id = {message["id"]: message for message in messages}
             citations = connection.execute(
                 """
-                SELECT c.message_id, c.label, c.locator, c.quoted_text, v.original_filename
+                SELECT c.message_id, c.label, c.locator, c.quoted_text, COALESCE(c.original_filename, v.original_filename) AS original_filename
                 FROM citation_snapshots AS c
                 LEFT JOIN document_versions AS v ON v.id = c.document_version_id
                 WHERE c.message_id IN (

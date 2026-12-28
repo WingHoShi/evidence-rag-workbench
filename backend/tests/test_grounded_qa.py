@@ -478,6 +478,9 @@ def test_successful_answer_is_saved_with_citation_snapshot(qa_app) -> None:
         f"/api/knowledge-bases/{knowledge_base['id']}/chat-sessions/{done['session_id']}/messages",
     )
 
+    document = qa_app.state.services.list_documents(knowledge_base["id"])[0]
+    assert request(qa_app, "DELETE", f"/api/knowledge-bases/{knowledge_base['id']}/documents/{document['id']}").status_code == 204
+    messages = request(qa_app, "GET", f"/api/knowledge-bases/{knowledge_base['id']}/chat-sessions/{done['session_id']}/messages")
     assert done["session_id"] == sessions.json()[0]["id"]
     assert [message["role"] for message in messages.json()] == ["user", "assistant"]
     assert messages.json()[1]["citations"] == [

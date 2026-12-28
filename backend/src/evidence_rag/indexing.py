@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +9,8 @@ from uuid import UUID, uuid5
 
 import pymupdf
 from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from modelscope import snapshot_download
 from qdrant_client.http import models as qmodels
 from sentence_transformers import SentenceTransformer
@@ -93,16 +96,27 @@ class DocumentParser:
         document = Document(path)
         sections: list[ParsedSection] = []
         heading: str | None = None
-        for index, paragraph in enumerate(document.paragraphs, start=1):
-            text = paragraph.text.strip()
-            if not text:
-                continue
-            if paragraph.style.name.startswith("Heading"):
-                heading = text
-                continue
-            sections.append(
-                ParsedSection(text=text, heading=heading, locator=f"paragraph {index}")
-            )
+        paragraph_index = table_index = 0
+        for block in document.element.body:
+            if block.tag.endswith("}p"):
+                paragraph_index += 1
+                paragraph = Paragraph(block, document)
+                text = paragraph.text.strip()
+                if not text:
+                    continue
+                if paragraph.style.name.startswith("Heading"):
+                    heading = text
+                    continue
+                sections.append(ParsedSection(text=text, heading=heading, locator=f"paragraph {paragraph_index}"))
+            elif block.tag.endswith("}tbl"):
+                table_index += 1
+                table = Table(block, document)
+                for row_index, row in enumerate(table.rows, 1):
+                    for cell_index, cell in enumerate(row.cells, 1):
+                        text = cell.text.strip()
+                        if text:
+                            sections.append(ParsedSection(text=text, heading=heading,
+                                locator=f"table {table_index}, row {row_index}, cell {cell_index}"))
         return self._require_text(sections)
 
     def _parse_pdf(self, path: Path) -> list[ParsedSection]:
@@ -374,6 +388,7 @@ class DocumentIndexingService:
         if document.get("status") == "not_queued":
             raise LifecycleError(409, "仅排队中的文档可以索引")
         try:
+            self.index.delete_document_vectors(knowledge_base_id, document["version_id"])
             self.lifecycle.database.upsert_index_state(
                 knowledge_base_id,
                 self.embedding_engine.model_name,
@@ -394,7 +409,6 @@ class DocumentIndexingService:
                 vectors=vectors,
                 dimension=self.embedding_engine.dimension,
             )
-            completed = self.lifecycle.database.complete_indexing(knowledge_base_id, document_id)
             self.lifecycle.database.upsert_index_state(
                 knowledge_base_id,
                 self.embedding_engine.model_name,
@@ -402,14 +416,13 @@ class DocumentIndexingService:
                 "ready",
                 indexed=True,
             )
+            completed = self.lifecycle.database.complete_indexing(knowledge_base_id, document_id)
             return completed or {}
         except DocumentParseError as error:
-            self._fail(knowledge_base_id, document_id, str(error))
+            self._fail(knowledge_base_id, document_id, document["version_id"], str(error))
             raise LifecycleError(422, str(error)) from error
-        except LifecycleError:
-            raise
         except Exception as error:
-            self._fail(knowledge_base_id, document_id, "索引任务失败")
+            self._fail(knowledge_base_id, document_id, document["version_id"], "索引任务失败")
             raise LifecycleError(500, "索引任务失败，请查看本地日志后重试") from error
 
     def rebuild_knowledge_base(self, knowledge_base_id: str) -> dict:
@@ -424,8 +437,20 @@ class DocumentIndexingService:
             "rebuilding",
         )
         documents = self.lifecycle.database.reset_knowledge_base_for_rebuild(knowledge_base_id)
+        failures = []
         for document in documents:
-            self.index_document(knowledge_base_id, document["id"])
+            try:
+                self.index_document(knowledge_base_id, document["id"])
+            except Exception:
+                failures.append(document["original_filename"])
+                try:
+                    self._fail(knowledge_base_id, document["id"], document["version_id"], "索引任务失败")
+                except Exception:
+                    logging.exception("无法记录重建失败的文档状态")
+        if failures:
+            self.lifecycle.database.upsert_index_state(knowledge_base_id, self.embedding_engine.model_name,
+                                                       self.embedding_engine.dimension, "failed")
+            raise LifecycleError(500, "以下文档重建失败：" + "、".join(failures))
         return self.index_status(knowledge_base_id)
 
     def index_status(self, knowledge_base_id: str) -> dict:
@@ -439,14 +464,34 @@ class DocumentIndexingService:
             "updated_at": None,
         }
 
-    def search(self, knowledge_base_id: str, query: str, limit: int = 5) -> list[dict]:
+    def search(self, knowledge_base_id: str, query: str, limit: int = 5, *, query_vector: list[float] | None = None) -> list[dict]:
         self.lifecycle._require_knowledge_base(knowledge_base_id)
         if not hasattr(self.index, "search"):
             raise LifecycleError(500, "当前向量索引不支持检索")
-        vector = self.embedding_engine.embed_queries([query])[0]
-        return self.index.search(knowledge_base_id, vector, limit)
+        vector = query_vector if query_vector is not None else self.embedding_engine.embed_queries([query])[0]
+        results = self.index.search(knowledge_base_id, vector, limit)
+        return self.completed_chunks(knowledge_base_id, results)
 
-    def _fail(self, knowledge_base_id: str, document_id: str, message: str) -> None:
+    def completed_chunks(self, knowledge_base_id: str, chunks: list[dict]) -> list[dict]:
+        completed = {doc["version_id"] for doc in self.lifecycle.database.list_documents(knowledge_base_id)
+                     if doc["status"] == "completed"}
+        return [chunk for chunk in chunks if chunk.get("document_version_id") in completed]
+
+    def recover_interrupted_indexes(self) -> None:
+        self.lifecycle.database.recover_interrupted_indexes()
+        for kb in self.lifecycle.database.list_knowledge_bases():
+            for document in self.lifecycle.database.list_documents(kb["id"]):
+                if document["status"] == "failed":
+                    try:
+                        self.index.delete_document_vectors(kb["id"], document["version_id"])
+                    except Exception:
+                        logging.exception("恢复失败文档时无法清理向量")
+
+    def _fail(self, knowledge_base_id: str, document_id: str, version_id: str, message: str) -> None:
+        try:
+            self.index.delete_document_vectors(knowledge_base_id, version_id)
+        except Exception:
+            logging.exception("无法清理失败文档的向量")
         self.lifecycle.database.fail_indexing(knowledge_base_id, document_id, message)
         self.lifecycle.database.upsert_index_state(
             knowledge_base_id,

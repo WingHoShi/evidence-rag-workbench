@@ -39,7 +39,7 @@ def create_app(
     active_settings = settings or Settings()
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.services.database.recover_interrupted_indexes()
+        app.state.indexing_service.recover_interrupted_indexes()
         yield
 
     app = FastAPI(title="Evidence RAG Workbench API", version="0.1.0", lifespan=lifespan)

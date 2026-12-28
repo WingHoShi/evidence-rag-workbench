@@ -52,21 +52,23 @@ class HybridRetriever:
                 self._chunks, self._bm25, self._cache_key = chunks, bm25, key
             return self._chunks, self._bm25
 
-    def vector_search(self, knowledge_base_id: str, question: str, limit: int = 5) -> list[dict]:
-        return self.indexing_service.search(knowledge_base_id, question, limit)
+    def vector_search(self, knowledge_base_id: str, question: str, limit: int = 5, *, query_vector: list[float] | None = None) -> list[dict]:
+        return self.indexing_service.search(knowledge_base_id, question, limit, query_vector=query_vector)
 
-    def hybrid_search(self, knowledge_base_id: str, question: str, limit: int = 5) -> list[dict]:
+    def hybrid_search(self, knowledge_base_id: str, question: str, limit: int = 5, *, query_vector: list[float] | None = None) -> list[dict]:
         candidate_limit = max(limit * 4, 20)
-        vector_results = self.vector_search(knowledge_base_id, question, candidate_limit)
+        vector_results = self.vector_search(knowledge_base_id, question, candidate_limit, query_vector=query_vector)
         chunks, bm25 = self._lexical_index(knowledge_base_id)
         if not chunks:
             return []
 
-        bm25_scores = bm25.get_scores(tokenize_for_bm25(question)) if bm25 else [0.0] * len(chunks)
+        query_tokens = set(tokenize_for_bm25(question))
+        bm25_scores = bm25.get_scores(list(query_tokens)) if bm25 else [0.0] * len(chunks)
+        valid_ids = {chunk["point_id"] for chunk in self.indexing_service.completed_chunks(knowledge_base_id, chunks)}
         bm25_ranked = [
             (chunk, float(score))
             for chunk, score in zip(chunks, bm25_scores, strict=True)
-            if score > 0
+            if chunk["point_id"] in valid_ids and query_tokens.intersection(tokenize_for_bm25(chunk["text"]))
         ]
         bm25_ranked.sort(key=lambda item: item[1], reverse=True)
 
@@ -84,6 +86,7 @@ class HybridRetriever:
                 **existing,
                 "vector_score": float(existing.get("vector_score", 0.0)),
                 "bm25_score": score,
+                "lexical_match": True,
             }
             ranks[point_id].append(rank)
 
@@ -96,7 +99,7 @@ class HybridRetriever:
 
     def has_reliable_evidence(self, results: list[dict]) -> bool:
         return any(
-            result.get("bm25_score", 0) > 0
+            result.get("lexical_match", False) or result.get("bm25_score", 0) > 0
             or result.get("vector_score", float("-inf")) >= self.min_vector_score
             for result in results
         )

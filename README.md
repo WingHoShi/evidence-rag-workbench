@@ -17,9 +17,9 @@
 
 排课中断后，如何从检查点恢复？从回答打开引用，再从历史记录核对当时的原文。
 
-[![观看 Evidence Studio 产品演示，时长 32 秒](docs/media/intro.webp)](docs/media/intro.mp4?raw=true)
+[![观看 Evidence Studio 产品演示，时长 32 秒](docs/media/intro.webp)](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64)
 
-[观看演示 · 32 秒 · 1080p](docs/media/intro.mp4?raw=true)　·　使用实际前端、示例数据和模拟接口。
+[观看演示 · 32 秒 · 1080p](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64)　·　使用实际前端、示例数据和模拟接口。
 
 ## 问答示例
 

@@ -17,9 +17,9 @@
 
 Can scheduling resume from a checkpoint after a crash? Follow the citation to the source, then reopen the saved passage from your chat history.
 
-[![Watch the 32-second Evidence Studio demo](docs/media/intro.webp)](docs/media/intro.mp4?raw=true)
+[![Watch the 32-second Evidence Studio demo](docs/media/intro.webp)](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64)
 
-[Watch the demo · 32 s · 1080p](docs/media/intro.mp4?raw=true) · Chinese UI and captions, sample data and simulated API responses.
+[Watch the demo · 32 s · 1080p](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64) · Chinese UI and captions, sample data and simulated API responses.
 
 ## Example
 

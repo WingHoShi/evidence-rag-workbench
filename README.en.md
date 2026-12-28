@@ -69,7 +69,7 @@ Default limits are 20 MiB per file and 100 MiB per knowledge base; see the [conf
 
 ## Interface and example
 
-This static repository preview uses sample data and simulated API responses. The play icon is part of the image; no playable video link is currently available:
+Preview of the product demo, using sample data and simulated API responses.
 
 ![Evidence Studio product demonstration preview](docs/media/intro.webp)
 

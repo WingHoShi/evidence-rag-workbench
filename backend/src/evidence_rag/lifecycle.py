@@ -133,10 +133,6 @@ class DocumentLifecycleService:
             raise LifecycleError(409, "仅失败的文档可以重试")
         return document
 
-    def mark_latest_task_failed(self, document_id: str, error_message: str) -> None:
-        if not self.database.mark_latest_task_failed(document_id, error_message):
-            raise LifecycleError(404, "文档不存在")
-
     def delete_knowledge_base(self, knowledge_base_id: str) -> None:
         self._require_knowledge_base(knowledge_base_id)
         documents = self.database.list_documents(knowledge_base_id)

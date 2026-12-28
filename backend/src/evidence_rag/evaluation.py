@@ -18,7 +18,7 @@ class GoldCase:
 @dataclass(frozen=True)
 class EvaluationObservation:
     case_id: str
-    retrieved_documents: tuple[str, ...]
+    retrieved_documents: tuple[str, ...] | None
     cited_documents: tuple[str, ...]
     outcome: str
     retrieval_ms: float
@@ -97,7 +97,8 @@ def evaluate(cases: list[GoldCase], observations: list[EvaluationObservation]) -
         for case in cases
         if by_id[case.id].total_ms is not None
     ]
-    ranked = _ranking_metrics(cases, {case.id: by_id[case.id].retrieved_documents for case in cases}, 5)
+    observed_cases = [case for case in cases if by_id[case.id].retrieved_documents is not None]
+    ranked = _ranking_metrics(observed_cases, {case.id: by_id[case.id].retrieved_documents for case in observed_cases}, 5)
     false_accepts = sum(
         case.expect_refusal and by_id[case.id].outcome == "answered"
         for case in cases
@@ -110,6 +111,7 @@ def evaluate(cases: list[GoldCase], observations: list[EvaluationObservation]) -
     return {
         "case_count": len(cases),
         "answerable_case_count": len(answerable),
+        "retrieval_observed_case_count": len(observed_cases),
         # Keep the historical key as document-level Hit@5 for report compatibility.
         "recall_at_5": ranked["document_hit_rate_at_5"],
         "document_hit_rate_at_5": ranked["document_hit_rate_at_5"],

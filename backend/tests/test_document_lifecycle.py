@@ -177,7 +177,7 @@ def test_delete_document_removes_owned_copy_and_requests_vector_cleanup(app) -> 
 def test_retry_creates_a_new_queued_parse_task_after_failure(app) -> None:
     knowledge_base = create_knowledge_base(app, "重试测试")
     document = upload(app, knowledge_base["id"], "source.txt", b"abc").json()
-    app.state.services.mark_latest_task_failed(document["id"], "解析器暂不可用")
+    app.state.services.database.fail_indexing(knowledge_base["id"], document["id"], "解析器暂不可用")
 
     retry = request(
         app,
@@ -221,3 +221,23 @@ def test_sqlite_schema_preserves_future_session_and_citation_tables(app) -> None
         "chat_messages",
         "citation_snapshots",
     }.issubset(table_names)
+
+
+def test_old_citation_database_is_migrated_and_backfilled(tmp_path):
+    import sqlite3
+    from evidence_rag.database import Database, SCHEMA
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    connection.executescript(SCHEMA.replace("    original_filename TEXT,\n    label TEXT NOT NULL,", "    label TEXT NOT NULL,"))
+    connection.execute("INSERT INTO knowledge_bases VALUES ('k', 'name', 'now', 'now')")
+    connection.execute("INSERT INTO documents VALUES ('d', 'k', 'now', 'now')")
+    connection.execute("INSERT INTO document_versions VALUES ('v', 'd', 'k', 1, 'old.txt', 'p', 'hash', 1, 'completed', NULL, 0, 'now', 'now')")
+    connection.execute("INSERT INTO chat_sessions VALUES ('s', 'k', NULL, 'now', 'now')")
+    connection.execute("INSERT INTO chat_messages VALUES ('m', 's', 'assistant', 'answer', 'now')")
+    connection.execute("INSERT INTO citation_snapshots VALUES ('c', 'm', 'v', NULL, 'S1', NULL, 'quote', 'now')")
+    connection.commit()
+    connection.close()
+    db = Database(path)
+    assert db.list_chat_messages('k', 's')[0]['citations'][0]['original_filename'] == 'old.txt'
+    db.delete_document('k', 'd')
+    assert db.list_chat_messages('k', 's')[0]['citations'][0]['original_filename'] == 'old.txt'

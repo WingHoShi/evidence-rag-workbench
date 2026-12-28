@@ -20,7 +20,7 @@ def observation_from_events(
 
     citation_labels = done["citation_labels"]
     cited_sources = [source for source in sources if source["label"] in citation_labels]
-    retrieved_documents = tuple(source["original_filename"] for source in sources)
+    retrieved_documents = None
     cited_documents = tuple(source["original_filename"] for source in cited_sources)
     generation_ms = done["generation_ms"]
     observation = EvaluationObservation(
@@ -36,7 +36,7 @@ def observation_from_events(
         "case_id": case_id,
         "outcome": observation.outcome,
         "answer": answer,
-        "retrieved_documents": list(retrieved_documents),
+        "retrieved_documents": None,
         "cited_documents": list(cited_documents),
         "retrieval_ms": observation.retrieval_ms,
         "generation_ms": observation.generation_ms,

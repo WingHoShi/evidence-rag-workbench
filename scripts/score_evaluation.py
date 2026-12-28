@@ -18,7 +18,7 @@ def load_observations(path: Path) -> list[EvaluationObservation]:
         item = json.loads(line)
         observations.append(EvaluationObservation(
             case_id=item["case_id"],
-            retrieved_documents=tuple(item["retrieved_documents"]),
+            retrieved_documents=tuple(item["retrieved_documents"]) if item["retrieved_documents"] is not None else None,
             cited_documents=tuple(item["cited_documents"]),
             outcome=item["outcome"],
             retrieval_ms=float(item["retrieval_ms"]),

@@ -109,18 +109,17 @@ class GroundedAnswerService:
         *,
         top_k: int = 5,
         history: list[str] | None = None,
+        candidates: list[dict] | None = None,
     ) -> AsyncIterator[tuple[str, dict]]:
         started_at = perf_counter()
         # 只对含指代的追问扩展检索，避免独立新问题被旧主题主导。
         followup = history and re.search(r"它|这个|那个|上面|前面|刚才|上述|其中|第[一二三123]个|\b(it|that|those|they)\b", question, re.I)
         query = question + " " + history[-1] if followup else question
         yield "progress", {"stage": "retrieving", "message": "正在检索知识库"}
-        candidates = await asyncio.to_thread(
-            self.retriever.hybrid_search,
-            knowledge_base_id,
-            query,
-            top_k + UNTRUSTED_CANDIDATE_BUFFER,
-        )
+        if candidates is None:
+            candidates = await asyncio.to_thread(
+                self.retriever.hybrid_search, knowledge_base_id, query, top_k + UNTRUSTED_CANDIDATE_BUFFER,
+            )
         retrieval_ms = (perf_counter() - started_at) * 1000
         evidence = [
             source

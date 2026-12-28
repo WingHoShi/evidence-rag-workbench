@@ -262,3 +262,113 @@ def test_embedding_model_change_requires_and_then_runs_rebuild(indexed_app) -> N
     assert rebuilt.status_code == 200, rebuilt.text
     assert status.json()["embedding_model"] == "fake-e5-v2"
     assert status.json()["status"] == "ready"
+
+@pytest.mark.parametrize("with_paragraphs", [False, True])
+def test_docx_tables_are_indexed_in_document_order(tmp_path, with_paragraphs):
+    path = tmp_path / "table.docx"
+    doc = Document()
+    if with_paragraphs:
+        doc.add_paragraph("before")
+    table = doc.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "alpha"
+    table.cell(0, 1).text = "beta"
+    if with_paragraphs:
+        doc.add_paragraph("after")
+    doc.save(path)
+    sections = DocumentParser().parse(path)
+    assert [s.text for s in sections] == (["before", "alpha", "beta", "after"] if with_paragraphs else ["alpha", "beta"])
+    assert next(s for s in sections if s.text == "beta").locator == "table 1, row 1, cell 2"
+
+
+def test_failed_upsert_is_cleaned_and_cleanup_failure_is_not_searchable(indexed_app, monkeypatch):
+    kb = create_knowledge_base(indexed_app, "failed-write")
+    doc = upload(indexed_app, kb["id"], "source.txt", b"unusualkeyword source")
+    index = indexed_app.state.indexing_service.index
+    original_upsert = index.upsert_chunks
+    original_delete = index.delete_document_vectors
+    calls = 0
+    def write_then_fail(**kwargs):
+        original_upsert(**kwargs)
+        raise RuntimeError("timeout after write")
+    def delete_fails_after_initial(*args):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("delete unavailable")
+        original_delete(*args)
+    monkeypatch.setattr(index, "upsert_chunks", write_then_fail)
+    monkeypatch.setattr(index, "delete_document_vectors", delete_fails_after_initial)
+    response = request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index")
+    assert response.status_code == 500
+    assert index.list_chunks(kb["id"])
+    assert not indexed_app.state.retriever.hybrid_search(kb["id"], "unusualkeyword")
+    assert indexed_app.state.services.database.get_document(kb["id"], doc["id"])["status"] == "failed"
+    monkeypatch.setattr(index, "delete_document_vectors", original_delete)
+    indexed_app.state.indexing_service.recover_interrupted_indexes()
+    assert not index.list_chunks(kb["id"])
+
+
+def test_rebuild_continues_after_document_failure(indexed_app):
+    kb = create_knowledge_base(indexed_app, "partial-rebuild")
+    docs = [upload(indexed_app, kb["id"], f"{i}.txt", f"content {i}".encode()) for i in range(3)]
+    for doc in docs:
+        assert request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index").status_code == 200
+    indexed_app.state.services.storage_path_for(docs[1]["id"]).write_text("", encoding="utf-8")
+    response = request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/rebuild-index")
+    assert response.status_code == 500
+    assert "1.txt" in response.json()["detail"]
+    assert {c["original_filename"] for c in indexed_app.state.indexing_service.index.list_chunks(kb["id"])} == {"0.txt", "2.txt"}
+    assert indexed_app.state.services.database.get_document(kb["id"], docs[1]["id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_high_frequency_exact_keywords_are_reliable(indexed_app, count):
+    kb = create_knowledge_base(indexed_app, "keywords")
+    for i in range(count):
+        doc = upload(indexed_app, kb["id"], f"{i}.txt", f"sharedkeyword unique{i}".encode())
+        assert request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index").status_code == 200
+    retriever = indexed_app.state.retriever
+    retriever.min_vector_score = 2.0
+    results = retriever.hybrid_search(kb["id"], "sharedkeyword")
+    assert len(results) == count
+    assert retriever.has_reliable_evidence(results)
+
+
+def test_precomputed_query_vector_is_reused(indexed_app):
+    kb = create_knowledge_base(indexed_app, "vector-reuse")
+    doc = upload(indexed_app, kb["id"], "source.txt", b"sharedkeyword")
+    assert request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index").status_code == 200
+    retriever = indexed_app.state.retriever
+    engine = retriever.indexing_service.embedding_engine
+    vector = engine.embed_queries(["sharedkeyword"])[0]
+    retriever.vector_search(kb["id"], "sharedkeyword", query_vector=vector)
+    retriever.hybrid_search(kb["id"], "sharedkeyword", query_vector=vector)
+    assert engine.queries == ["sharedkeyword"]
+
+
+def test_state_update_failure_after_write_cleans_vectors(indexed_app, monkeypatch):
+    kb = create_knowledge_base(indexed_app, "state-error")
+    doc = upload(indexed_app, kb["id"], "source.txt", b"state failure source")
+    database = indexed_app.state.services.database
+    original = database.upsert_index_state
+    def fail_ready(*args, **kwargs):
+        if args[3] == "ready":
+            raise RuntimeError("database failure")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(database, "upsert_index_state", fail_ready)
+    response = request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index")
+    assert response.status_code == 500
+    assert not indexed_app.state.indexing_service.index.list_chunks(kb["id"])
+    assert database.get_document(kb["id"], doc["id"])["status"] == "failed"
+
+
+def test_startup_recovery_cleans_interrupted_vectors(indexed_app):
+    kb = create_knowledge_base(indexed_app, "interrupted")
+    doc = upload(indexed_app, kb["id"], "source.txt", b"interrupted source")
+    service = indexed_app.state.indexing_service
+    assert request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index").status_code == 200
+    with service.lifecycle.database.connection() as db:
+        db.execute("UPDATE document_versions SET status='running' WHERE id=?", (doc["version_id"],))
+    service.recover_interrupted_indexes()
+    assert not service.index.list_chunks(kb["id"])
+    assert service.lifecycle.database.get_document(kb["id"], doc["id"])["status"] == "failed"

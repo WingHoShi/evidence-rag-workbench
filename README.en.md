@@ -11,15 +11,51 @@
 
 [简体中文](README.md) · **English**
 
-[Download and install](#download-and-install) · [Product and features](#product-and-features) · [Interface and example](#interface-and-example) · [Using the app](#using-the-app) · [Architecture](#architecture) · [Evaluation](#evaluation) · [FAQ](#faq) · [Privacy](#privacy-and-limitations)
+[Walkthrough](#walkthrough) · [Product and features](#product-and-features) · [Example](#example) · [Download and install](#download-and-install) · [Using the app](#using-the-app) · [Architecture](#architecture) · [Evaluation](#evaluation) · [FAQ](#faq) · [Privacy](#privacy-and-limitations)
 
 </div>
 
+## Walkthrough
+
+Can scheduling resume from a checkpoint after a crash? Follow the citation to the source, then reopen the saved passage from your chat history.
+
+[![Watch the 32-second Evidence Studio demo](docs/media/intro.webp)](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64)
+
+[Watch the demo · 32 s · 1080p](https://github.com/user-attachments/assets/a5657795-fc5c-42dc-9d2f-6aa2da293c64) · Chinese UI and captions, sample data and simulated API responses.
+
+## Product and features
+
+Evidence Studio organizes local documents into searchable knowledge bases, answers questions using retrieval-augmented generation (RAG), and keeps snapshots of cited passages. It is intended for individual study, technical documentation lookup, and organizing reference material; the included fictional documents demonstrate finding recovery steps in a troubleshooting guide.
+
+| Module | Input and purpose | Result and limits |
+| --- | --- | --- |
+| Knowledge bases | Create multiple bases and select the current scope | Retrieval and conversation history are isolated by knowledge base |
+| Document import | Batch upload Markdown (`.md`, `.markdown`), TXT, DOCX, and text-layer PDF | Start indexing after upload; scans need separate OCR |
+| Index and retrieval | Parse and chunk documents, embed locally with multilingual-e5-small | Qdrant vector search and BM25 term search, fused using RRF |
+| Grounded questions | A question, the current base, and retrieved passages | An answer with citations; the system can abstain when evidence is insufficient |
+| Citations and history | Open citations in answers or history | Inspect saved passages, locations, and versions; snapshots survive individual document deletion |
+| Model settings | Your OpenAI-compatible endpoint, model name, and key | Save local settings and test the connection; no model quota is included |
+| Evaluation | Controlled cases or a separate document acceptance set | Inspect retrieval hits, actual citations, and abstention separately; see the [evaluation notes](docs/evaluation.md) |
+
+Default limits are 20 MiB per file and 100 MiB per knowledge base; see the [configuration template](.env.example). Deleting an entire knowledge base also deletes its history; deleting a single document does not erase historical snapshots.
+
+## Example
+
+| Step | Content |
+| --- | --- |
+| Input | “If the scheduling node crashes, do we need to collect student information again?” |
+| Inspect citation | Open `[S1]` in the answer and examine [checkpoint_guide.md](evaluation/controlled_docs/checkpoint_guide.md) |
+| Check the source | The fictional Campus Planner saves a checkpoint after intake. After a scheduling crash, it resumes from the last completed checkpoint; a checkpoint belongs to the same `thread_id`. |
+
+![Citation S1 showing checkpoint recovery steps](docs/images/citation-example.png)
+
+For another example, upload [workflow_design.md](evaluation/controlled_docs/workflow_design.md) and ask how to handle a calendar API 5xx versus a missing course name. The source specifies at most three attempts for the former, including the initial request; the latter requires pausing for clarification.
+
 ## Download and install
 
-**The current distribution is source code + Docker; there is no prebuilt installer or Release.** Choose either download:
+**The current distribution is source code + Docker; no prebuilt installer is provided.** Download the source archive from [GitHub Releases](https://github.com/WingHoShi/evidence-rag-workbench/releases):
 
-- [Download the source ZIP](https://github.com/WingHoShi/evidence-rag-workbench/archive/refs/heads/main.zip) and extract it.
+- [Download the v1.0.0 source ZIP](https://github.com/WingHoShi/evidence-rag-workbench/releases/download/v1.0.0/evidence-rag-workbench-v1.0.0.zip) and extract it.
 - Or clone with Git:
 
 ```sh
@@ -50,40 +86,6 @@ Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)**. When rebuilding after a
 5. Ask “If the scheduling node crashes, do we need to collect student information again?” Open the answer's citation and compare it with the source.
 
 > You can import and index without a generation model. Saving settings makes no model call; connection tests and questions may incur charges. The project provides no public model quota. Complete settings saved in the UI take precedence over `.env`.
-
-## Product and features
-
-Evidence Studio organizes local documents into searchable knowledge bases, answers questions using retrieval-augmented generation (RAG), and keeps snapshots of cited passages. It is intended for individual study, technical documentation lookup, and organizing reference material; the included fictional documents demonstrate finding recovery steps in a troubleshooting guide.
-
-| Module | Input and purpose | Result and limits |
-| --- | --- | --- |
-| Knowledge bases | Create multiple bases and select the current scope | Retrieval and conversation history are isolated by knowledge base |
-| Document import | Batch upload Markdown (`.md`, `.markdown`), TXT, DOCX, and text-layer PDF | Start indexing after upload; scans need separate OCR |
-| Index and retrieval | Parse and chunk documents, embed locally with multilingual-e5-small | Qdrant vector search and BM25 term search, fused using RRF |
-| Grounded questions | A question, the current base, and retrieved passages | An answer with citations; the system can abstain when evidence is insufficient |
-| Citations and history | Open citations in answers or history | Inspect saved passages, locations, and versions; snapshots survive individual document deletion |
-| Model settings | Your OpenAI-compatible endpoint, model name, and key | Save local settings and test the connection; no model quota is included |
-| Evaluation | Controlled cases or a separate document acceptance set | Inspect retrieval hits, actual citations, and abstention separately; see the [evaluation notes](docs/evaluation.md) |
-
-Default limits are 20 MiB per file and 100 MiB per knowledge base; see the [configuration template](.env.example). Deleting an entire knowledge base also deletes its history; deleting a single document does not erase historical snapshots.
-
-## Interface and example
-
-Preview of the product demo, using sample data and simulated API responses.
-
-![Evidence Studio product demonstration preview](docs/media/intro.webp)
-
-### Example question
-
-| Step | Content |
-| --- | --- |
-| Input | “If the scheduling node crashes, do we need to collect student information again?” |
-| Inspect citation | Open `[S1]` in the answer and examine [checkpoint_guide.md](evaluation/controlled_docs/checkpoint_guide.md) |
-| Check the source | The fictional Campus Planner saves a checkpoint after intake. After a scheduling crash, it resumes from the last completed checkpoint; a checkpoint belongs to the same `thread_id`. |
-
-![Citation S1 showing checkpoint recovery steps](docs/images/citation-example.png)
-
-For another example, upload [workflow_design.md](evaluation/controlled_docs/workflow_design.md) and ask how to handle a calendar API 5xx versus a missing course name. The source specifies at most three attempts for the former, including the initial request; the latter requires pausing for clarification.
 
 ## Using the app
 

@@ -33,11 +33,11 @@ Evidence Studio organizes local documents into searchable knowledge bases, answe
 | Document import | Batch upload Markdown (`.md`, `.markdown`), TXT, DOCX, and text-layer PDF | Start indexing after upload; scans need separate OCR |
 | Index and retrieval | Parse and chunk documents, embed locally with multilingual-e5-small | Qdrant vector search and BM25 term search, fused using RRF |
 | Grounded questions | A question, the current base, and retrieved passages | An answer with citations; the system can abstain when evidence is insufficient |
-| Citations and history | Open citations in answers or history | Inspect saved passages, locations, and versions; snapshots survive individual document deletion |
+| Citations and history | Open citations in answers or history | Inspect saved filenames, locations, and passages. Snapshots survive individual document deletion |
 | Model settings | Your OpenAI-compatible endpoint, model name, and key | Save local settings and test the connection; no model quota is included |
 | Evaluation | Controlled cases or a separate document acceptance set | Inspect retrieval hits, actual citations, and abstention separately; see the [evaluation notes](docs/evaluation.md) |
 
-Default limits are 20 MiB per file and 100 MiB per knowledge base; see the [configuration template](.env.example). Deleting an entire knowledge base also deletes its history; deleting a single document does not erase historical snapshots.
+Default limits are 20 MiB per file and 100 MiB per knowledge base. See the [configuration template](.env.example) for overrides. Each knowledge base rejects duplicate content. Indexing has separate [DOCX, PDF, and chunk limits](docs/setup.md#文档导入与解析限制). Deleting a knowledge base via the API also deletes its history. Deleting a single document preserves historical snapshots.
 
 ## Example
 
@@ -55,8 +55,8 @@ For another example, upload [workflow_design.md](evaluation/controlled_docs/work
 
 **The current distribution is source code + Docker; no prebuilt installer is provided.** Download the source archive from [GitHub Releases](https://github.com/WingHoShi/evidence-rag-workbench/releases):
 
-- [Download the v1.0.0 source ZIP](https://github.com/WingHoShi/evidence-rag-workbench/releases/download/v1.0.0/evidence-rag-workbench-v1.0.0.zip) and extract it.
-- Or clone with Git:
+- [Download the v1.0.0 source ZIP](https://github.com/WingHoShi/evidence-rag-workbench/releases/download/v1.0.0/evidence-rag-workbench-v1.0.0.zip) and extract it. The archive contains the code for that release.
+- To include subsequent fixes on the main branch, clone the repository with Git.
 
 ```sh
 git clone https://github.com/WingHoShi/evidence-rag-workbench.git
@@ -91,9 +91,9 @@ Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)**. When rebuilding after a
 
 ### From import to verification
 
-1. Upload files to the intended knowledge base and check their status. Uploading does not finish indexing automatically; after a batch upload, you can start all indexing tasks.
-2. Ask a question after indexing. Open a citation to inspect the corresponding source passage.
-3. Revisit answers and citation snapshots in history. Removing an uploaded copy in the app does not modify the original source file.
+1. Upload files to the intended knowledge base and start indexing manually. “Start all” (「全部开始索引」) processes every queued or failed document in that base in sequence, including files hidden by search.
+2. After indexing, click Send or press Ctrl / ⌘ + Enter. Questions can contain up to 4,000 characters. Model settings let you select 1–5 candidate passages (default 5). Several may come from one file. The answer displays only the passages it cites.
+3. Open a conversation in history to continue it, or choose 「新提问」 to start a separate conversation. After cancellation or disconnection, check history before retrying. The provider may already have billed the request. Removing an uploaded copy leaves the original file intact.
 4. Check important conclusions yourself: valid citation labels do not prove that every claim is supported by the source.
 
 ### Data and maintenance
@@ -131,7 +131,10 @@ flowchart LR
     API --> R[Vector search + BM25]
     Q --> R
     R --> F[RRF rank fusion]
-    F --> L[OpenAI-compatible model service]
+    F --> C{Usable evidence}
+    C -->|Yes| L[OpenAI-compatible model service]
+    C -->|No| N[Abstain]
+    N -->|SSE events| UI
     L --> V[Citation label validation]
     V -->|SSE events| UI
     API --> DB[SQLite: documents, conversations and snapshots]
@@ -139,8 +142,8 @@ flowchart LR
 
 | Design | Implementation and trade-off |
 | --- | --- |
-| Retrieval | [Indexing](backend/src/evidence_rag/indexing.py) uses local multilingual-e5-small; [retrieval](backend/src/evidence_rag/retrieval.py) fuses vector and BM25 ranks with RRF rather than adding scores on different scales. |
-| Answering | The [answer service](backend/src/evidence_rag/answering.py) checks candidate evidence, buffers the full answer, and validates citation labels before returning SSE events. This can catch invalid labels before display, at the cost of a longer initial wait. |
+| Retrieval | [Indexing](backend/src/evidence_rag/indexing.py) writes local E5 vectors in batches. [Retrieval](backend/src/evidence_rag/retrieval.py) uses only completed document versions in the selected base and caches the most recent base’s BM25 index. RRF combines lexical and vector ranks to avoid adding scores on different scales. |
+| Answering | The [answer service](backend/src/evidence_rag/answering.py) sends live SSE progress updates. It buffers the answer and validates citation labels before sending the text. Only the `done` event confirms that the exchange was saved. |
 | Traceability | The [database](backend/src/evidence_rag/database.py) stores history and citation snapshots for later inspection; privacy cleanup must therefore include history and backups. |
 | Configuration | [Model settings](backend/src/evidence_rag/model_config.py) are stored locally. A complete UI configuration takes precedence over environment configuration; changing the endpoint requires re-entering the key. |
 
@@ -148,11 +151,11 @@ flowchart LR
 
 Retrieving a document and actually citing it are different outcomes. The project checks:
 
-1. Whether an expected document appears in the top five retrieval results.
+1. Whether the top five retrieved passages include an expected document in the controlled evaluation. Live acceptance cannot recover the original ranking and reports the retrieval hit rate as unobserved.
 2. Whether an actual citation includes an expected document; the [event parser](backend/src/evidence_rag/live_evaluation.py) filters using `done.citation_labels`.
 3. Whether the system abstains without evidence and avoids refusing when evidence is sufficient.
 
-The repository contains **40 original controlled cases** and a separate **10-question LangGraph document acceptance set**; the corpora and scopes differ. The 2026-12-26 controlled run evaluated retrieval only. A legacy script counted all candidate sources as citations, so its figures cannot establish answer quality. See the [evaluation notes](docs/evaluation.md) for historical observations, metric definitions, and reproduction conditions; these results are not an accuracy guarantee for all documents or answers.
+The repository contains **40 original controlled cases** and a separate **10-question LangGraph document acceptance set** with a different corpus and scope. The controlled script measures retrieval by default and calls the chat model only with `--with-generation`. The 2026-12-26 controlled run evaluated retrieval only. A legacy script counted all candidate sources as citations, so its figures cannot establish answer quality. See the [evaluation notes](docs/evaluation.md) for historical observations, metric definitions, and reproduction conditions. These results do not guarantee accuracy on other documents or answers.
 
 ## Project structure and documentation
 
@@ -190,6 +193,6 @@ Evidence Studio.cmd         Windows launcher
 ## Privacy and limitations
 
 - This is a local, single-user application. Do not expose it directly to the public internet or upload documents you are not authorized to share.
-- Parsing and vector indexing run locally. **The configured model provider receives the question, selected passages, and up to two earlier questions from the same conversation, each truncated to 240 characters.**
+- By default, parsing and indexing run locally. During generation, **the configured provider receives the question, candidate passages with filenames and headings, and up to two earlier questions from the same conversation, each truncated to 240 characters.** This can include passages that the final answer never cites.
 - The API key is stored in plaintext on the host at `runtime-config/model.json`. Configuration, logs, volumes, backups, and snapshots may contain keys or sensitive material; inspect and protect them before sharing.
 - Valid citation labels do not verify every claim. Read the source for important conclusions. Removing a document copy does not automatically erase historical snapshots or backups.

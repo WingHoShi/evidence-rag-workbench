@@ -446,6 +446,8 @@ class Database:
 
     def list_chat_messages(self, knowledge_base_id: str, session_id: str) -> list[dict] | None:
         with self.connection() as connection:
+            # 会话、消息与引用必须来自同一个读快照，避免读到并发追问的新引用。
+            connection.execute("BEGIN")
             session = connection.execute(
                 "SELECT id FROM chat_sessions WHERE id = ? AND knowledge_base_id = ?",
                 (session_id, knowledge_base_id),

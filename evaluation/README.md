@@ -9,10 +9,10 @@
 真实运行应将每条记录写成 JSONL 后调用：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\score_evaluation.py data\evaluation\hybrid-observations.jsonl --output data\evaluation\hybrid-report.json
+.\.venv\Scripts\python.exe scripts\score_evaluation.py data\evaluation\hybrid-observations.jsonl --output data\evaluation\hybrid-rescored.json
 ```
 
-记录必须包含 `case_id`、`retrieved_documents`、`cited_documents`、`outcome`、`retrieval_ms` 和可选 `generation_ms`、`total_ms`。评分器输出文档 Hit@5、平均文档召回、MRR、nDCG、引用命中、误放行/误拒答和平均/P50/P95 耗时；不生成或伪造任何指标。
+纯检索记录包含 `case_id`、`retrieved_documents`（文件名数组）和 `retrieval_ms`。带生成结果的记录还需 `cited_documents` 和 `outcome`（`answered` 或 `refused`），可附 `generation_ms` 和 `total_ms`。实时验收没有原始排名，`retrieved_documents` 为 `null`，评分时需指定对应的 `--gold`。每个文件只使用一种记录格式，题目 ID 与金标一一对应。
 
 `run_controlled_evaluation.py` 会分别输出纯向量和混合检索的文档 Hit@5、平均文档召回、MRR、nDCG、平均/P50/P95 检索耗时与观察记录；只有显式传入 `--with-generation` 并配置真实模型后，才会输出引用、拒答和端到端耗时。真实聊天模型请求可能计费，运行前应确认费用和资料范围。
 

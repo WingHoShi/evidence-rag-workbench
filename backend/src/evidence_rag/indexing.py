@@ -3,10 +3,12 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from threading import Lock, RLock
 from typing import Protocol
 from uuid import UUID, uuid5
+from zipfile import BadZipFile, ZipFile
 
 import pymupdf
 from docx import Document
@@ -23,6 +25,11 @@ from evidence_rag.vector_store import VectorIndex, create_qdrant_client
 
 # 限制一次驻留内存的向量和单次 Qdrant 请求体，独立于模型推理的 batch_size。
 INDEX_BATCH_SIZE = 256
+# 限制压缩文件展开后的处理量，上传字节数不代表解析规模。
+MAX_DOCX_BYTES = 100 * 1024 * 1024
+MAX_PDF_PAGES = 5_000
+MAX_PDF_CHARS = 20_000_000
+MAX_CHUNKS = 100_000
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,11 @@ class DocumentParseError(ValueError):
     pass
 
 
+def _check_chunk_limit(count: int) -> None:
+    if count >= MAX_CHUNKS:
+        raise DocumentParseError("文档片段过多，请拆分后上传")
+
+
 class EmbeddingEngine(Protocol):
     model_name: str
     dimension: int
@@ -56,49 +68,60 @@ class EmbeddingEngine(Protocol):
 class DocumentParser:
     def parse(self, path: Path) -> list[ParsedSection]:
         suffix = path.suffix.lower()
-        if suffix in {".md", ".markdown"}:
-            return self._parse_markdown(path)
-        if suffix == ".txt":
-            return self._parse_text(path)
+        if suffix in {".md", ".markdown", ".txt"}:
+            return self._parse_text(path, markdown=suffix != ".txt")
         if suffix == ".docx":
-            return self._parse_docx(path)
+            try:
+                return self._parse_docx(path)
+            except (BadZipFile, KeyError, SyntaxError, NotImplementedError) as error:
+                raise DocumentParseError("DOCX 格式损坏或不受支持，请重新导出后上传") from error
         if suffix == ".pdf":
-            return self._parse_pdf(path)
+            try:
+                return self._parse_pdf(path)
+            except pymupdf.FileDataError as error:
+                raise DocumentParseError("PDF 格式损坏或不受支持，请重新导出后上传") from error
         raise DocumentParseError("不支持该文件类型")
 
-    def _parse_markdown(self, path: Path) -> list[ParsedSection]:
+    def _parse_text(self, path: Path, *, markdown: bool) -> list[ParsedSection]:
         sections: list[ParsedSection] = []
         heading: str | None = None
-        buffer: list[str] = []
+        buffer = StringIO()
 
         def flush() -> None:
-            text = "\n".join(buffer).strip()
+            text = buffer.getvalue().strip()
             if text:
-                locator = f"heading: {heading}" if heading else "document start"
+                _check_chunk_limit(len(sections))
+                locator = f"paragraph {len(sections) + 1}"
+                if markdown:
+                    locator = f"heading: {heading}" if heading else "document start"
                 sections.append(ParsedSection(text=text, heading=heading, locator=locator))
-            buffer.clear()
+            buffer.seek(0)
+            buffer.truncate()
 
-        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            match = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
-            if match:
-                flush()
-                heading = match.group(1)
-            else:
-                buffer.append(line)
+        with path.open(encoding="utf-8-sig", errors="replace") as source:
+            for line in source:
+                match = re.match(r"^#{1,6}\s+(\S.*)", line) if markdown else None
+                if match:
+                    flush()
+                    heading = match.group(1).rstrip()
+                elif not markdown and line.isspace():
+                    flush()
+                else:
+                    buffer.write(line)
         flush()
         return self._require_text(sections)
 
-    def _parse_text(self, path: Path) -> list[ParsedSection]:
-        source = path.read_text(encoding="utf-8-sig", errors="replace")
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n", source) if part.strip()]
-        sections = [
-            ParsedSection(text=paragraph, heading=None, locator=f"paragraph {index}")
-            for index, paragraph in enumerate(paragraphs, start=1)
-        ]
-        return self._require_text(sections)
-
     def _parse_docx(self, path: Path) -> list[ParsedSection]:
-        document = Document(path)
+        with ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > 4096 or sum(item.file_size for item in entries) > MAX_DOCX_BYTES:
+                raise DocumentParseError("DOCX 解压后过大或条目过多，请拆分后上传")
+            if any(item.flag_bits & 1 for item in entries):
+                raise DocumentParseError("请先解除 DOCX 密码保护再上传")
+        try:
+            document = Document(path)
+        except ValueError as error:
+            raise DocumentParseError("文件不是有效的 DOCX 文档，请重新导出后上传") from error
         sections: list[ParsedSection] = []
         heading: str | None = None
         paragraph_index = table_index = 0
@@ -112,6 +135,7 @@ class DocumentParser:
                 if paragraph.style.name.startswith("Heading"):
                     heading = text
                     continue
+                _check_chunk_limit(len(sections))
                 sections.append(ParsedSection(text=text, heading=heading, locator=f"paragraph {paragraph_index}"))
             elif block.tag.endswith("}tbl"):
                 table_index += 1
@@ -120,6 +144,7 @@ class DocumentParser:
                     for cell_index, cell in enumerate(row.cells, 1):
                         text = cell.text.strip()
                         if text:
+                            _check_chunk_limit(len(sections))
                             sections.append(ParsedSection(text=text, heading=heading,
                                 locator=f"table {table_index}, row {row_index}, cell {cell_index}"))
         return self._require_text(sections)
@@ -127,8 +152,16 @@ class DocumentParser:
     def _parse_pdf(self, path: Path) -> list[ParsedSection]:
         sections: list[ParsedSection] = []
         with pymupdf.open(path) as document:
+            if not document.is_pdf or document.needs_pass:
+                raise DocumentParseError("请上传有效且未加密的 PDF 文件")
+            if document.page_count > MAX_PDF_PAGES:
+                raise DocumentParseError("PDF 页数过多，请拆分后上传")
+            characters = 0
             for page_number, page in enumerate(document, start=1):
                 text = page.get_text("text").strip()
+                characters += len(text)
+                if characters > MAX_PDF_CHARS:
+                    raise DocumentParseError("PDF 提取文本过长，请拆分后上传")
                 if text:
                     sections.append(
                         ParsedSection(text=text, heading=None, locator=f"page {page_number}")
@@ -165,6 +198,7 @@ def chunk_sections(
                     end = boundary
             piece = text[start:end].strip()
             if piece:
+                _check_chunk_limit(len(chunks))
                 chunks.append(
                     DocumentChunk(
                         text=piece,
@@ -411,11 +445,13 @@ class DocumentIndexingService:
             raise LifecycleError(404, "文档不存在或不属于该知识库")
         if document["status"] == "not_queued":
             raise LifecycleError(409, "仅排队中的文档可以索引")
+        path = None
         try:
+            path = self.lifecycle.storage_path_for(document_id)
             if not rebuilding:
                 self._set_state(knowledge_base_id, "indexing")
                 self.index.delete_document_vectors(knowledge_base_id, document["version_id"])
-            sections = self.parser.parse(self.lifecycle.storage_path_for(document_id))
+            sections = self.parser.parse(path)
             chunks = chunk_sections(sections)
             for start in range(0, len(chunks), INDEX_BATCH_SIZE):
                 batch = chunks[start:start + INDEX_BATCH_SIZE]
@@ -430,14 +466,16 @@ class DocumentIndexingService:
                 )
             return database.finish_indexing(knowledge_base_id, document, rebuilding=rebuilding)
         except Exception as error:
-            try:
-                self.index.delete_document_vectors(knowledge_base_id, document["version_id"])
-            except Exception:
-                logging.exception("无法清理失败文档的向量")
-            parse_error = isinstance(error, DocumentParseError)
-            message = str(error) if parse_error else "索引任务失败"
+            if path is not None:
+                try:
+                    self.index.delete_document_vectors(knowledge_base_id, document["version_id"])
+                except Exception:
+                    logging.exception("无法清理失败文档的向量")
+            message = str(error) if isinstance(error, (DocumentParseError, LifecycleError)) else "索引任务失败"
             database.finish_indexing(knowledge_base_id, document, message, rebuilding=rebuilding)
-            if parse_error:
+            if isinstance(error, LifecycleError):
+                raise
+            if isinstance(error, DocumentParseError):
                 raise LifecycleError(422, message) from error
             logging.exception("索引任务失败，文档 ID %s", document_id)
             raise LifecycleError(500, "索引任务失败，请查看本地日志后重试") from error

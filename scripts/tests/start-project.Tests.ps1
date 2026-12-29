@@ -64,7 +64,10 @@ function Invoke-DockerCommand {
     if ($script:Mode -in @('missing-compose', 'standalone') -and $command -eq 'compose version') { throw 'Compose missing' }
     if ($script:Mode -eq 'stopped' -and $command -like 'info*') { throw 'engine not ready' }
     if ($command -eq 'compose version') { return 'Docker Compose version v2.30.0' }
-    if ($command -like 'context inspect*') { return '"npipe:////./pipe/dockerDesktopLinuxEngine"' }
+    if ($command -like 'context inspect*') {
+        if ($script:Mode -eq 'remote') { return '"ssh://example.invalid"' }
+        return '"npipe:////./pipe/dockerDesktopLinuxEngine"'
+    }
     if ($script:Mode -eq 'up-failed' -and $CommandArgs -contains 'up') { throw 'up failed' }
     return ''
 }
@@ -89,6 +92,11 @@ try {
     $env:DOCKER_HOST = 'npipe:////./pipe/dockerDesktopLinuxEngine'
     $env:DOCKER_CONTEXT = 'my-local-context'
     $env:DOCKER_CONFIG = 'C:/custom docker profile'
+    $script:Mode = 'remote'
+    Assert-Throws { Invoke-ProjectStart -NoBrowser } 'local'
+    Assert-True ($script:Calls.Count -eq 1 -and $script:Calls[0][0] -eq 'context') 'Reject a remote context before querying the engine'
+    $script:Calls = @()
+    $script:Mode = 'ok'
     Invoke-ProjectStart -NoBrowser
     $up = @($script:Calls | Where-Object { $_ -contains 'up' })
     Assert-True ($up.Count -eq 1) 'One startup command'

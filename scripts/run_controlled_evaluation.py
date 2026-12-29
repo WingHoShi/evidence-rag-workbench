@@ -36,7 +36,7 @@ def build_services(settings: Settings, index: QdrantChunkIndex):
     retriever = HybridRetriever(indexing, index, min_vector_score=settings.retrieval_min_vector_score)
     knowledge_base = lifecycle.create_knowledge_base("受控评测语料")
     for source in sorted((ROOT / "evaluation" / "controlled_docs").glob("*.md")):
-        relative_path = Path("fixtures") / source.name
+        relative_path = Path("uploads") / knowledge_base["id"] / source.name
         target = settings.data_dir / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
@@ -60,7 +60,6 @@ def evaluation_workspace():
             data_dir=work_dir / "data",
             qdrant_mode="local",
             qdrant_path=work_dir / "qdrant",
-            embedding_model_dir=ROOT / "models" / "multilingual-e5-small",
         )
         index = QdrantChunkIndex(settings, collection_name="controlled_evaluation")
         try:
@@ -77,7 +76,7 @@ def write_jsonl(path: Path, rows: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, default=Path("data/evaluation"))
-    parser.add_argument("--with-generation", action="store_true", help="调用 .env 配置的真实 OpenAI-compatible API")
+    parser.add_argument("--with-generation", action="store_true", help="调用真实模型，优先使用网页配置，文件不存在时回退环境配置")
     args = parser.parse_args()
     cases = load_gold_cases(ROOT / "evaluation" / "gold_cases.jsonl")
     with evaluation_workspace() as (settings, knowledge_base_id, retriever):

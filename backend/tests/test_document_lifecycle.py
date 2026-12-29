@@ -209,6 +209,78 @@ def test_delete_knowledge_base_removes_its_document_copies_and_vector_scope(app)
     assert request(app, "GET", "/api/knowledge-bases").json() == []
 
 
+def test_upload_keeps_only_the_display_name(app):
+    kb = create_knowledge_base(app, "filenames")["id"]
+    response = upload(app, kb, r"folder\notes.txt", b"abc")
+    assert response.json()["original_filename"] == "notes.txt"
+
+
+def test_misplaced_upload_is_rejected_before_read_or_vector_cleanup(app):
+    from evidence_rag.lifecycle import LifecycleError
+
+    service = app.state.services
+    kb = create_knowledge_base(app, "A")["id"]
+    other = create_knowledge_base(app, "B")["id"]
+    doc = upload(app, kb, "a.txt", b"a").json()
+    other_doc = upload(app, other, "b.txt", b"b").json()
+    copy = service.storage_path_for(other_doc["id"])
+    with service.database.connection() as db:
+        db.execute("UPDATE document_versions SET storage_path = ? WHERE id = ?",
+                   (copy.relative_to(service.settings.data_dir).as_posix(), doc["version_id"]))
+    with pytest.raises(LifecycleError, match="路径"):
+        service.storage_path_for(doc["id"])
+    url = f"/api/knowledge-bases/{kb}"
+    assert request(app, "POST", url + f"/documents/{doc['id']}/index").status_code == 409
+    for path in (url + f"/documents/{doc['id']}", url):
+        assert request(app, "DELETE", path).status_code == 409
+    assert copy.read_bytes() == b"b"
+    assert not service.vector_index.deleted_documents
+    assert not service.vector_index.deleted_knowledge_bases
+
+
+def test_upload_path_must_not_resolve_to_another_copy(app, monkeypatch):
+    from evidence_rag.lifecycle import LifecycleError
+
+    service = app.state.services
+    kb = create_knowledge_base(app, "copies")["id"]
+    doc = upload(app, kb, "a.txt", b"a").json()
+    copy = service.storage_path_for(doc["id"])
+    resolve = Path.resolve
+    # 模拟链接解析结果，Windows 上也无需创建符号链接的权限。
+    monkeypatch.setattr(Path, "resolve", lambda path, *args, **kwargs:
+                        copy.with_name("other.txt") if path == copy else resolve(path, *args, **kwargs))
+    with pytest.raises(LifecycleError, match="路径"):
+        service.delete_document(kb, doc["id"])
+    assert copy.read_bytes() == b"a" and not service.vector_index.deleted_documents
+
+
+def test_history_reads_messages_and_citations_from_one_snapshot(app, monkeypatch):
+    from contextlib import contextmanager
+
+    database = app.state.services.database
+    with database.connection() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    kb = create_knowledge_base(app, "history")["id"]
+    session = database.save_chat_exchange(kb, "first", "answer", [])
+    connect = database.connection
+
+    def append_before_citations(sql):
+        if "FROM citation_snapshots" in sql:
+            database.save_chat_exchange(kb, "second", "answer [S1]",
+                                        [{"label": "S1", "quoted_text": "source"}], session)
+
+    @contextmanager
+    def concurrent_read():
+        with connect() as db:
+            db.set_trace_callback(append_before_citations)
+            yield db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "connection", concurrent_read)
+        assert len(database.list_chat_messages(kb, session)) == 2
+    assert database.list_chat_messages(kb, session)[3]["citations"][0]["quoted_text"] == "source"
+
+
 def test_sqlite_schema_preserves_future_session_and_citation_tables(app) -> None:
     table_names = app.state.services.database.table_names()
 

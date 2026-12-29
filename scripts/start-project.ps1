@@ -97,6 +97,13 @@ function Invoke-ProjectStart {
     Push-Location -LiteralPath $script:ProjectRoot
     try {
         Write-Host '[1/3] Checking Docker Desktop and Compose...'
+        # DOCKER_CONTEXT overrides DOCKER_HOST. Check before the first engine request.
+        if ($env:DOCKER_HOST -and -not $env:DOCKER_CONTEXT) {
+            $endpoint = $env:DOCKER_HOST
+        } else {
+            $endpoint = ((Invoke-DockerCommand -CommandArgs @('context', 'inspect', '--format', '{{json .Endpoints.docker.Host}}')) -join '').Trim('"')
+        }
+        Assert-LocalDockerEndpoint $endpoint
         try { $null = Invoke-DockerCommand -CommandArgs @('info', '--format', '{{.ServerVersion}}') }
         catch { throw 'Docker Desktop is not ready. Open Docker Desktop manually, wait until the Linux engine is running, then click this shortcut again. No containers were started by this attempt.' }
         $script:StandaloneCompose = $null
@@ -106,13 +113,6 @@ function Invoke-ProjectStart {
             $versionText = (Invoke-StandaloneCompose -ComposeArgs @('version')) -join ' '
         }
         Assert-ComposeVersion $versionText
-        # DOCKER_CONTEXT overrides DOCKER_HOST in the Docker CLI.
-        if ($env:DOCKER_HOST -and -not $env:DOCKER_CONTEXT) {
-            $endpoint = $env:DOCKER_HOST
-        } else {
-            $endpoint = ((Invoke-DockerCommand -CommandArgs @('context', 'inspect', '--format', '{{json .Endpoints.docker.Host}}')) -join '').Trim('"')
-        }
-        Assert-LocalDockerEndpoint $endpoint
 
         $null = New-Item -ItemType Directory -Path (Join-Path $script:ProjectRoot 'runtime-config') -Force
         Write-Host '[2/3] Starting Evidence RAG Workbench...'

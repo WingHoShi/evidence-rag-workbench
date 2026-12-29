@@ -52,3 +52,23 @@ def test_generation_refusal_preserves_retrieval_and_reuses_query_vector(tmp_path
     assert row["outcome"] == "refused"
     report = json.loads((tmp_path / "hybrid-report.json").read_text(encoding="utf-8"))
     assert report["recall_at_5"] == 1
+    assert row["total_ms"] == 2 + row["retrieval_ms"] + row["embedding_ms"]
+    assert report["average_total_ms"] == row["total_ms"]
+
+
+def test_controlled_workspace_forces_local_index_and_closes_on_setup_failure(monkeypatch):
+    import pytest
+    from scripts import run_controlled_evaluation as controlled
+
+    closed = []
+    monkeypatch.setenv("EVIDENCE_RAG_QDRANT_MODE", "server")
+
+    def fail(settings, index):
+        assert settings.qdrant_mode == "local"
+        monkeypatch.setattr(index, "close", lambda: closed.append(True))
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(controlled, "build_services", fail)
+    with pytest.raises(RuntimeError, match="interrupted"), controlled.evaluation_workspace():
+        pass
+    assert closed == [True]

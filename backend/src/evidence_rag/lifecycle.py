@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -33,6 +35,22 @@ class DocumentLifecycleService:
         self.upload_root = settings.data_dir / "uploads"
         self.staging_root = self.upload_root / ".staging"
         self.staging_root.mkdir(parents=True, exist_ok=True)
+        self._writing: set[str] = set()
+        self._lock = Lock()
+
+    @contextmanager
+    def writing(self, knowledge_base_id: str):
+        # 单进程内保护跨 SQLite、文件与向量库的写操作，不让请求排队等待模型。
+        with self._lock:
+            if knowledge_base_id in self._writing:
+                raise LifecycleError(409, "该知识库正在更新，请稍后重试")
+            self._writing.add(knowledge_base_id)
+        try:
+            self._require_knowledge_base(knowledge_base_id)
+            yield
+        finally:
+            with self._lock:
+                self._writing.remove(knowledge_base_id)
 
     def create_knowledge_base(self, name: str) -> dict:
         cleaned_name = name.strip()
@@ -42,10 +60,8 @@ class DocumentLifecycleService:
             raise LifecycleError(422, "知识库名称不能超过 80 个字符")
         try:
             return self.database.create_knowledge_base(cleaned_name)
-        except Exception as error:
-            if "UNIQUE constraint failed" in str(error):
-                raise LifecycleError(409, "已存在同名知识库") from error
-            raise
+        except sqlite3.IntegrityError as error:
+            raise LifecycleError(409, "已存在同名知识库") from error
 
     def list_knowledge_bases(self) -> list[dict]:
         return self.database.list_knowledge_bases()
@@ -53,8 +69,7 @@ class DocumentLifecycleService:
     async def upload_document(self, knowledge_base_id: str, upload: UploadFile) -> dict:
         self._require_knowledge_base(knowledge_base_id)
         filename = Path(upload.filename or "").name
-        suffix = Path(filename).suffix.lower()
-        if not filename or suffix not in SUPPORTED_SUFFIXES:
+        if Path(filename).suffix.lower() not in SUPPORTED_SUFFIXES:
             raise LifecycleError(422, "仅支持 Markdown、TXT、DOCX 和可复制文本 PDF 文件")
 
         staging_path = self.staging_root / f"{uuid4()}.part"
@@ -72,40 +87,40 @@ class DocumentLifecycleService:
                     digest.update(chunk)
                     destination.write(chunk)
 
-            sha256 = digest.hexdigest()
-            if self.database.duplicate_hash_exists(knowledge_base_id, sha256):
-                raise LifecycleError(409, "该知识库已存在内容相同的文件")
-            if self.database.total_size(knowledge_base_id) + size_bytes > self.settings.max_knowledge_base_bytes:
-                raise LifecycleError(
-                    413,
-                    f"单知识库不能超过 {self.settings.max_knowledge_base_bytes} 字节",
-                )
-
-            document_id = str(uuid4())
-            version_id = str(uuid4())
-            relative_path = Path("uploads") / knowledge_base_id / document_id / f"{version_id}{suffix}"
-            final_path = self.settings.data_dir / relative_path
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-            staging_path.replace(final_path)
-            try:
-                document = self.database.create_document(
-                    knowledge_base_id=knowledge_base_id,
-                    original_filename=filename,
-                    storage_path=relative_path.as_posix(),
-                    sha256=sha256,
-                    size_bytes=size_bytes,
-                )
-            except Exception:
-                self._remove_owned_file(final_path)
-                raise
-            if not document:
-                raise RuntimeError("文档元数据创建失败")
-            return document
+            with self.writing(knowledge_base_id):
+                return self._store_upload(knowledge_base_id, filename, staging_path, digest.hexdigest(), size_bytes)
         finally:
             try:
                 self._remove_owned_file(staging_path)
             finally:
                 await upload.close()
+
+    def _store_upload(self, knowledge_base_id: str, filename: str, staging_path: Path,
+                      sha256: str, size_bytes: int) -> dict:
+        suffix = Path(filename).suffix.lower()
+        if self.database.duplicate_hash_exists(knowledge_base_id, sha256):
+            raise LifecycleError(409, "该知识库已存在内容相同的文件")
+        if self.database.total_size(knowledge_base_id) + size_bytes > self.settings.max_knowledge_base_bytes:
+            raise LifecycleError(
+                413,
+                f"单知识库不能超过 {self.settings.max_knowledge_base_bytes} 字节",
+            )
+
+        relative_path = Path("uploads") / knowledge_base_id / str(uuid4()) / f"{uuid4()}{suffix}"
+        final_path = self.settings.data_dir / relative_path
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        staging_path.replace(final_path)
+        try:
+            return self.database.create_document(
+                knowledge_base_id=knowledge_base_id,
+                original_filename=filename,
+                storage_path=relative_path.as_posix(),
+                sha256=sha256,
+                size_bytes=size_bytes,
+            )
+        except Exception:
+            self._remove_owned_file(final_path)
+            raise
 
     def list_documents(self, knowledge_base_id: str) -> list[dict]:
         self._require_knowledge_base(knowledge_base_id)
@@ -118,15 +133,17 @@ class DocumentLifecycleService:
         return tasks
 
     def delete_document(self, knowledge_base_id: str, document_id: str) -> None:
-        document = self.database.get_document(knowledge_base_id, document_id)
-        if document is None:
-            raise LifecycleError(404, "文档不存在或不属于该知识库")
-        self.vector_index.delete_document_vectors(knowledge_base_id, document["version_id"])
-        self._remove_owned_file(self.storage_path_for(document_id))
-        self.database.delete_document(knowledge_base_id, document_id)
+        with self.writing(knowledge_base_id):
+            document = self.database.get_document(knowledge_base_id, document_id)
+            if document is None:
+                raise LifecycleError(404, "文档不存在或不属于该知识库")
+            self.vector_index.delete_document_vectors(knowledge_base_id, document["version_id"])
+            self._remove_owned_file(self.storage_path_for(document_id))
+            self.database.delete_document(knowledge_base_id, document_id)
 
     def retry_document(self, knowledge_base_id: str, document_id: str) -> dict:
-        document = self.database.retry_document(knowledge_base_id, document_id)
+        with self.writing(knowledge_base_id):
+            document = self.database.retry_document(knowledge_base_id, document_id)
         if document is None:
             raise LifecycleError(404, "文档不存在或不属于该知识库")
         if document.get("status") == "not_failed":
@@ -134,12 +151,16 @@ class DocumentLifecycleService:
         return document
 
     def delete_knowledge_base(self, knowledge_base_id: str) -> None:
-        self._require_knowledge_base(knowledge_base_id)
-        documents = self.database.list_documents(knowledge_base_id)
-        self.vector_index.delete_knowledge_base_vectors(knowledge_base_id)
-        for document in documents:
-            self._remove_owned_file(self.storage_path_for(document["id"]))
-        self.database.delete_knowledge_base(knowledge_base_id)
+        with self.writing(knowledge_base_id):
+            with self.database.connection() as db:
+                paths = db.execute(
+                    "SELECT storage_path FROM document_versions WHERE knowledge_base_id = ?",
+                    (knowledge_base_id,),
+                ).fetchall()
+            self.vector_index.delete_knowledge_base_vectors(knowledge_base_id)
+            for row in paths:
+                self._remove_owned_file(self.settings.data_dir / row["storage_path"])
+            self.database.delete_knowledge_base(knowledge_base_id)
 
     def storage_path_for(self, document_id: str) -> Path:
         with self.database.connection() as connection:

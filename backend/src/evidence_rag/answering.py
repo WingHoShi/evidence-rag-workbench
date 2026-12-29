@@ -9,6 +9,7 @@ from typing import Protocol
 
 import httpx
 
+from evidence_rag.lifecycle import LifecycleError
 from evidence_rag.retrieval import HybridRetriever
 from evidence_rag.settings import ConfigurationError, Settings
 from evidence_rag.model_config import ModelConfigStore
@@ -59,21 +60,34 @@ class OpenAICompatibleChatClient:
                 async with client.stream("POST", url, json=payload, headers=headers) as response:
                     if response.status_code >= 300:
                         raise ModelProviderError("模型服务返回错误")
+                    finished = False
+                    has_text = False
                     async for line in response.aiter_lines():
-                        if not line.startswith("data: "):
+                        if not line.startswith("data:"):
                             continue
-                        data = line.removeprefix("data: ").strip()
+                        data = line[5:].strip()
                         if data == "[DONE]":
-                            return
+                            finished = True
+                            break
                         try:
                             event = json.loads(data)
-                            content = event["choices"][0].get("delta", {}).get("content")
-                        except (IndexError, KeyError, TypeError, json.JSONDecodeError) as error:
+                            if event["choices"] == [] and "usage" in event:
+                                continue
+                            choice = event["choices"][0]
+                            reason = choice.get("finish_reason")
+                            if reason not in (None, "stop"):
+                                raise ModelProviderError("模型未正常完成回答")
+                            finished = finished or reason == "stop"
+                            content = choice.get("delta", {}).get("content")
+                            if content is not None and not isinstance(content, str):
+                                raise TypeError
+                        except (AttributeError, IndexError, KeyError, TypeError, json.JSONDecodeError) as error:
                             raise ModelProviderError("模型流式响应格式异常") from error
                         if content:
-                            yield str(content)
-        except ModelProviderError:
-            raise
+                            has_text = has_text or bool(content.strip())
+                            yield content
+                    if not finished or not has_text:
+                        raise ModelProviderError("模型流式响应不完整")
         except httpx.HTTPError as error:
             raise ModelProviderError("模型服务网络异常") from error
 
@@ -117,14 +131,22 @@ class GroundedAnswerService:
         query = question + " " + history[-1] if followup else question
         yield "progress", {"stage": "retrieving", "message": "正在检索知识库"}
         if candidates is None:
-            candidates = await asyncio.to_thread(
-                self.retriever.hybrid_search, knowledge_base_id, query, top_k + UNTRUSTED_CANDIDATE_BUFFER,
-            )
+            try:
+                candidates = await asyncio.to_thread(
+                    self.retriever.hybrid_search, knowledge_base_id, query, top_k + UNTRUSTED_CANDIDATE_BUFFER,
+                )
+            except LifecycleError as error:
+                yield "error", {"message": error.detail}
+                return
+            except Exception:
+                yield "error", {"message": "检索失败，请检查索引和向量服务后重试。"}
+                return
         retrieval_ms = (perf_counter() - started_at) * 1000
         evidence = [
             source
             for source in candidates
-            if not _contains_untrusted_instruction(source["text"])
+            if not any(_contains_untrusted_instruction(source.get(field) or "")
+                       for field in ("original_filename", "heading", "text"))
         ][:top_k]
         reliable = bool(evidence and self.retriever.has_reliable_evidence(evidence))
         sources = self._sources(evidence) if reliable else []
@@ -154,9 +176,6 @@ class GroundedAnswerService:
         yield "progress", {"stage": "generating", "message": "正在生成回答"}
         try:
             pieces = [piece async for piece in self.chat_client.stream(messages)]
-        except ModelProviderError:
-            yield "error", {"message": PROVIDER_ERROR_MESSAGE}
-            return
         except Exception:
             yield "error", {"message": PROVIDER_ERROR_MESSAGE}
             return

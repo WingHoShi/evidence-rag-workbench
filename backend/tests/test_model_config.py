@@ -144,3 +144,18 @@ def test_model_client_refuses_redirect_without_forwarding_key(store):
     with pytest.raises(ModelProviderError):
         asyncio.run(run())
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize("ending", [
+    'data:{"choices":[],"usage":{"total_tokens":2}}\r\n\r\ndata:[DONE]\r\n\r\n',
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+])
+def test_provider_accepts_usage_only_frames_and_explicit_completion(store, ending):
+    body = 'data:{"choices":[{"delta":{"content":"ok"}}]}\r\n\r\n' + ending
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+    client = OpenAICompatibleChatClient(store.settings, transport=transport)
+
+    async def collect():
+        return [piece async for piece in client.stream([])]
+
+    assert asyncio.run(collect()) == ["ok"]

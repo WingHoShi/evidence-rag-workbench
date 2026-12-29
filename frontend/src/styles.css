@@ -83,7 +83,6 @@ progress { width: 100%; }
 .message-content p, .message-content h2 { margin: 10px 0; }
 .message-content code { font: .92em/1.8 Consolas, monospace; background: var(--sidebar); padding: 2px 4px; border-radius: 4px; }
 .message-content pre { padding: 16px; background: var(--sidebar); overflow: auto; }
-.message-content img { max-width: 100%; }
 .citations { margin-top: 24px; }
 .citations > button { min-height: 42px; border: 1px solid transparent; border-bottom-color: var(--line); border-radius: 8px; }
 .citations > button:hover:not(:disabled) { border-color: var(--line); background: var(--sidebar); }

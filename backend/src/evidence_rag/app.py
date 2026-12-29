@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
@@ -39,8 +41,12 @@ def create_app(
     active_settings = settings or Settings()
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.indexing_service.recover_interrupted_indexes()
-        yield
+        try:
+            app.state.indexing_service.recover_interrupted_indexes()
+            yield
+        finally:
+            if vector_index is None:
+                active_index.close()
 
     app = FastAPI(title="Evidence RAG Workbench API", version="0.1.0", lifespan=lifespan)
     app.state.settings = active_settings
@@ -150,7 +156,7 @@ def create_app(
             raise lifecycle_error(error) from error
 
     @app.post("/api/knowledge-bases/{knowledge_base_id}/chat/stream")
-    async def stream_answer(knowledge_base_id: str, payload: ChatQuestion) -> StreamingResponse:
+    def stream_answer(knowledge_base_id: str, payload: ChatQuestion) -> StreamingResponse:
         if not payload.question.strip():
             raise HTTPException(422, "问题不能为空")
         try:
@@ -181,14 +187,14 @@ def create_app(
                     cited_sources = [
                         source for source in sources if source["label"] in data["citation_labels"]
                     ]
-                    session_id = app.state.services.database.save_chat_exchange(
-                        knowledge_base_id,
-                        payload.question,
-                        answer,
-                        cited_sources,
-                        payload.session_id,
-                    )
-                    data = {**data, "session_id": session_id}
+                    try:
+                        session_id = await asyncio.to_thread(
+                            app.state.services.database.save_chat_exchange,
+                            knowledge_base_id, payload.question, answer, cited_sources, payload.session_id,
+                        )
+                        data = {**data, "session_id": session_id}
+                    except sqlite3.Error:
+                        event, data = "error", {"message": "保存问答失败，请检查知识库和本地存储后重试。"}
                 yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(

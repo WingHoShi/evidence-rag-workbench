@@ -1,4 +1,4 @@
-import { Children, FormEvent, ReactNode, useRef, useEffect, useState } from 'react'
+import { Children, FormEvent, memo, ReactNode, useRef, useEffect, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkCjkFriendly from 'remark-cjk-friendly/bidi'
 import { api, ChatMessage, ChatSession, Citation, DocumentItem, IndexStatus, KnowledgeBase, streamAnswer } from './api'
@@ -9,7 +9,8 @@ import ModelSettings from './ModelSettings'
 type Page = 'workbench' | 'history' | 'documents'
 type IndexProgress = { completed: number; total: number; currentFilename?: string; failures: number; active: boolean }
 type ChatProgress = { stage: string; message: string; count_scope?: string }
-const statusText: Record<string, string> = { queued: '等待索引', running: '正在索引', ready: '已就绪', completed: '已就绪', failed: '索引失败', not_indexed: '尚未索引' }
+const statusText: Record<string, string> = { queued: '等待索引', running: '正在索引', indexing: '正在索引', rebuilding: '正在重建', ready: '已就绪', completed: '已就绪', failed: '索引失败', not_indexed: '尚未索引' }
+const canIndex = (doc: DocumentItem) => doc.status === 'queued' || doc.status === 'failed'
 
 function Sheet({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -24,7 +25,7 @@ function Sheet({ title, close, children }: { title: string; close: () => void; c
   </dialog>
 }
 
-function Answer({ message }: { message: ChatMessage }) {
+const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const citations = message.citations
   const [index, setIndex] = useState<number | null>(null)
   const current = index === null ? null : citations[index]
@@ -40,6 +41,8 @@ function Answer({ message }: { message: ChatMessage }) {
       <ReactMarkdown remarkPlugins={[remarkCjkFriendly]} components={{
         p: ({ children }) => <p>{annotate(children)}</p>,
         li: ({ children }) => <li>{annotate(children)}</li>,
+        strong: ({ children }) => <strong>{annotate(children)}</strong>,
+        img: ({ alt }) => <span>{alt || '图片未加载'}</span>,
       }}>{message.content}</ReactMarkdown>
     </div>
     {citations.length > 0 && <section className="citations" aria-label="回答引用">
@@ -60,7 +63,7 @@ function Answer({ message }: { message: ChatMessage }) {
     </Sheet>}
     </section>}
   </>
-}
+})
 
 function App() {
   const [page, setPage] = useState<Page>('workbench')
@@ -77,12 +80,19 @@ function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [name, setName] = useState('')
   const [question, setQuestion] = useState('')
-  const [topK, setTopK] = useState(() => Number(localStorage.getItem('evidence-rag-top-k') || 5))
+  const [topK, setTopK] = useState(() => {
+    const saved = Number(localStorage.getItem('evidence-rag-top-k'))
+    return Number.isInteger(saved) && saved >= 1 && saved <= 5 ? saved : 5
+  })
   const [busy, setBusy] = useState(false)
   const [chatStreaming, setChatStreaming] = useState(false)
   const [chatProgress, setChatProgress] = useState<ChatProgress[]>([])
   const [notice, setNotice] = useState('')
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const contentRequest = useRef(0)
+  const sessionRequest = useRef(0)
   const chatAbortController = useRef<AbortController | null>(null)
   useEffect(() => setSearch(''), [page, selectedId])
   const currentLibrary = useRef(selectedId)
@@ -91,15 +101,33 @@ function App() {
   async function refreshKnowledgeBases(preferredId?: string) {
     const items = await api.listKnowledgeBases()
     setKnowledgeBases(items)
-    const nextId = preferredId || selectedId || items[0]?.id || ''
-    if (items.some((item) => item.id === nextId)) setSelectedId(nextId)
+    const nextId = preferredId || currentLibrary.current
+    setSelectedId(items.some(item => item.id === nextId) ? nextId : items[0]?.id || '')
+    if (!items.length) setLoading(false)
+  }
+  async function refreshSessions(knowledgeBaseId: string) {
+    const request = ++sessionRequest.current
+    const items = await api.listSessions(knowledgeBaseId)
+    if (currentLibrary.current === knowledgeBaseId && request === sessionRequest.current) setSessions(items)
   }
   async function refreshContent(knowledgeBaseId: string) {
-    const [nextDocuments, nextIndex, nextSessions] = await Promise.all([api.listDocuments(knowledgeBaseId), api.indexStatus(knowledgeBaseId), api.listSessions(knowledgeBaseId)])
-    if (currentLibrary.current !== knowledgeBaseId) return
-    setDocuments(nextDocuments); setIndexStatus(nextIndex); setSessions(nextSessions)
+    const request = ++contentRequest.current
+    setLoading(true); setLoadError('')
+    const [docs, index, history] = await Promise.allSettled([
+      api.listDocuments(knowledgeBaseId), api.indexStatus(knowledgeBaseId), refreshSessions(knowledgeBaseId),
+    ])
+    if (currentLibrary.current !== knowledgeBaseId || request !== contentRequest.current) return
+    if (docs.status === 'fulfilled') setDocuments(docs.value)
+    if (index.status === 'fulfilled') setIndexStatus(index.value)
+    const failed = ['文档', '索引状态', '历史记录'].filter((_, i) => [docs, index, history][i].status === 'rejected')
+    if (failed.length) setLoadError(failed.join('、') + '加载失败')
+    setLoading(false)
   }
-  useEffect(() => { void refreshKnowledgeBases().catch((error: Error) => setNotice(error.message)) }, [])
+  function loadLibraries() {
+    setLoading(true); setLoadError('')
+    void refreshKnowledgeBases().catch(() => { setLoading(false); setLoadError('知识库列表加载失败') })
+  }
+  useEffect(loadLibraries, [])
   useEffect(() => { void api.getModelConfig().then(value => setModelConfigured(value.configured)).catch(() => setNotice('无法读取模型配置，请到设置页检查。')) }, [])
   useEffect(() => {
     currentLibrary.current = selectedId
@@ -107,7 +135,7 @@ function App() {
     if (!selectedId) { setMessages([]); setIndexProgress(null); return }
     setIndexProgress(null)
     setActiveSessionId(undefined); setMessages([])
-    void refreshContent(selectedId).catch((error: Error) => setNotice(error.message))
+    void refreshContent(selectedId)
   }, [selectedId])
 
   async function createKnowledgeBase(event: FormEvent) {
@@ -128,27 +156,25 @@ function App() {
       setNotice(failures.length ? `已上传 ${uploaded}/${files.length} 个文件；失败：${failures.join('；')}` : `已上传 ${uploaded} 个文件，请开始索引。`)
     } catch (error) { setNotice((error as Error).message) } finally { event.target.value = ''; setBusy(false) }
   }
-  async function indexDocuments(documentIds: string[]) {
+  async function indexDocuments(items: DocumentItem[]) {
     if (!selectedId) return
     const failures: string[] = []
     let indexed = 0
     try {
-      setBusy(true); setIndexProgress({ completed: 0, total: documentIds.length, failures: 0, active: true })
-      for (const documentId of documentIds) {
-        const item = documents.find((document) => document.id === documentId)
-        const currentFilename = item?.original_filename || '文档'
-        setIndexProgress({ completed: indexed, total: documentIds.length, currentFilename, failures: failures.length, active: true })
+      setBusy(true); setNotice('')
+      for (const item of items) {
+        const currentFilename = item.original_filename
+        setIndexProgress({ completed: indexed + failures.length, total: items.length, currentFilename, failures: failures.length, active: true })
         try {
-          if (item?.status === 'failed') await api.retryDocument(selectedId, documentId)
-          await api.indexDocument(selectedId, documentId)
+          if (item.status === 'failed') await api.retryDocument(selectedId, item.id)
+          await api.indexDocument(selectedId, item.id)
           indexed += 1
         } catch (error) { failures.push(currentFilename + '：' + (error as Error).message) }
-        setIndexProgress({ completed: indexed, total: documentIds.length, currentFilename, failures: failures.length, active: true })
       }
+      setIndexProgress({ completed: items.length, total: items.length, failures: failures.length, active: false })
+      setNotice(failures.length ? `已完成 ${indexed}/${items.length} 个文件索引；失败：${failures.join('；')}` : items.length === 1 ? '索引完成，可以开始提问。' : `已完成 ${indexed} 个文件索引，可以开始提问。`)
       await refreshContent(selectedId)
-      setIndexProgress({ completed: indexed, total: documentIds.length, failures: failures.length, active: false })
-      setNotice(failures.length ? `已完成 ${indexed}/${documentIds.length} 个文件索引；失败：${failures.join('；')}` : documentIds.length === 1 ? '索引完成，可以开始提问。' : `已完成 ${indexed} 个文件索引，可以开始提问。`)
-    } catch (error) { setNotice((error as Error).message) } finally { setIndexProgress((current) => current ? { ...current, active: false } : null); setBusy(false) }
+    } finally { setBusy(false) }
   }
   async function removeDocument(documentId: string) {
     if (!selectedId || !window.confirm('删除只会移除项目数据目录中的副本和向量，确定继续吗？')) return
@@ -156,11 +182,11 @@ function App() {
   }
   async function openSession(sessionId: string) {
     if (!selectedId) return
-    try { setBusy(true); setMessages(await api.listMessages(selectedId, sessionId)); setActiveSessionId(sessionId); setPage('history') } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) }
+    try { setBusy(true); setMessages(await api.listMessages(selectedId, sessionId)); setChatProgress([]); setNotice(''); setActiveSessionId(sessionId); setPage('history') } catch (error) { setNotice((error as Error).message) } finally { setBusy(false) }
   }
   async function ask(event: FormEvent) {
     event.preventDefault()
-    if (!selectedId || !question.trim()) return
+    if (!selectedId || busy || chatAbortController.current || !question.trim()) return
     const askedQuestion = question.trim(); let sources: Citation[] = []; let answer = ''
     if ([...askedQuestion].length > 4000) {
       setNotice('问题不能超过 4000 个字符，请精简后再提问。')
@@ -176,7 +202,12 @@ function App() {
         if (event.event === 'delta') answer += event.data.text
         if (event.event === 'done') {
           const citedSources = sources.filter((source) => event.data.citation_labels.includes(source.label))
-          setActiveSessionId(event.data.session_id); setMessages((current) => [...current, { role: 'user', content: askedQuestion, citations: [] }, { role: 'assistant', content: answer, citations: citedSources }]); setQuestion(''); setPage('workbench'); setNotice('回答已保存到本地历史。'); void api.listSessions(selectedId).then(items => { if (currentLibrary.current === selectedId) setSessions(items) }).catch(() => setNotice('历史记录刷新失败'))
+          setActiveSessionId(event.data.session_id)
+          setMessages((current) => [...current, { role: 'user', content: askedQuestion, citations: [] }, { role: 'assistant', content: answer, citations: citedSources }])
+          setQuestion(''); setPage('workbench'); setNotice('回答已保存到本地历史。')
+          void refreshSessions(selectedId).catch(() => {
+            if (currentLibrary.current === selectedId) setLoadError('历史记录刷新失败')
+          })
         }
         if (event.event === 'refusal') setNotice(event.data.reason)
         if (event.event === 'error') {
@@ -186,11 +217,11 @@ function App() {
       }, controller.signal)
     } catch (error) {
       if (controller.signal.aborted) {
-        setChatProgress([{ stage: 'cancelled', message: '已取消本次问答，未保存回答' }])
+        setChatProgress([{ stage: 'cancelled', message: '已停止接收回答' }])
         setNotice('本次问答已取消，可以重新提问。')
       } else {
         const message = (error as Error).message
-        setChatProgress((current) => [...current, { stage: 'disconnected', message: '连接中断，未保存回答，可重试' }])
+        setChatProgress((current) => [...current, { stage: 'disconnected', message: '未收到完整回答，请先检查历史记录再重试' }])
         setNotice(message)
       }
     } finally {
@@ -200,8 +231,8 @@ function App() {
   }
   function cancelChat() { chatAbortController.current?.abort() }
   function updateTopK(value: number) { setTopK(value); localStorage.setItem('evidence-rag-top-k', String(value)) }
-  const indexableDocumentIds = documents.filter((document) => document.status === 'queued' || document.status === 'failed').map((document) => document.id)
-  const indexProgressText = indexProgress && (indexProgress.active ? `正在索引 ${indexProgress.completed} / ${indexProgress.total}（${Math.round(indexProgress.completed / indexProgress.total * 100)}%）` : `索引完成 ${indexProgress.completed} / ${indexProgress.total}`)
+  const indexableDocuments = documents.filter(canIndex)
+  const indexProgressText = indexProgress && (indexProgress.active ? `正在索引 ${indexProgress.completed} / ${indexProgress.total}（${Math.round(indexProgress.completed / indexProgress.total * 100)}%）` : `索引成功 ${indexProgress.completed - indexProgress.failures} / ${indexProgress.total}`)
 
   const lastAnswer = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -218,6 +249,12 @@ function App() {
   const start = () => { setPage('workbench'); setActiveSessionId(undefined); setMessages([]); setChatProgress([]); setNotice(''); setSearch('') }
   const composer = <form className="question-form" onSubmit={ask}>
     <textarea rows={home ? 2 : 1} value={question} onChange={event => setQuestion(event.target.value)}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          event.currentTarget.form?.requestSubmit()
+        }
+      }}
       placeholder={home ? '输入问题，从知识库中查找答案…' : '继续追问当前知识库…'} aria-label="问题" disabled={!selectedId || busy} />
     <div className="tools">
       <Icon name="folder" />
@@ -227,7 +264,7 @@ function App() {
       </select>
       <small>问答 · 最多 {topK} 个来源</small>
       {chatStreaming ? <button key="chat-cancel" className="cancel" type="button" onClick={cancelChat}>取消</button> :
-        <button key="chat-submit" className="send" aria-label="提问" title="提问" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>}
+        <button key="chat-submit" className="send" aria-label="提问" title="提问（Ctrl / ⌘ + Enter）" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>}
     </div>
   </form>
   const modelGuide = page === 'workbench' && modelConfigured === false && <div className="notice">尚未配置生成模型。你可以先管理文档，或<button className="text-button" onClick={() => setSettingsOpen(true)}>前往设置自己的 API</button>。</div>
@@ -239,9 +276,9 @@ function App() {
     <aside className="sidebar">
       <div className="brand"><Icon name="file"/>Evidence Studio</div>
       <nav aria-label="主导航">
-        <button className={page === 'workbench' ? 'active' : ''} onClick={() => setPage('workbench')}><Icon name="chat"/>检索与问答</button>
-        <button className={page === 'history' ? 'active' : ''} onClick={() => setPage('history')}><Icon name="history"/>历史记录</button>
-        <button className={page === 'documents' ? 'active' : ''} onClick={() => setPage('documents')}><Icon name="file"/>文档与索引</button>
+        <button disabled={chatStreaming} className={page === 'workbench' ? 'active' : ''} onClick={() => setPage('workbench')}><Icon name="chat"/>检索与问答</button>
+        <button disabled={chatStreaming} className={page === 'history' ? 'active' : ''} onClick={() => setPage('history')}><Icon name="history"/>历史记录</button>
+        <button disabled={chatStreaming} className={page === 'documents' ? 'active' : ''} onClick={() => setPage('documents')}><Icon name="file"/>文档与索引</button>
       </nav>
       <section aria-label="知识库列表" className="libraries"><h2>知识库</h2>
         {knowledgeBases.map(kb => <button key={kb.id} disabled={busy} className={kb.id === selectedId ? 'active' : ''}
@@ -257,6 +294,10 @@ function App() {
         {conversation && <button disabled={busy} onClick={start}>＋ 新提问</button>}
       </header>
       {notice && <p className="notice" role="status">{notice}</p>}
+      {loading && <p className="notice" role="status">正在加载知识库…</p>}
+      {loadError && <p className="notice" role="alert">{loadError}。
+        <button className="text-button" disabled={busy} onClick={() => selectedId ? refreshContent(selectedId) : loadLibraries()}>重新加载</button>
+      </p>}
       {chatProgress.length > 0 && <ol className="chat-progress" aria-label="问答进度" aria-live="polite">
         {chatProgress.map((item, index) => <li key={`${item.stage}-${index}`}><span>{item.message}</span>{item.count_scope && <small>{item.count_scope}</small>}</li>)}
       </ol>}
@@ -264,31 +305,32 @@ function App() {
         <small>问答时，问题和选中片段会发送给配置的模型服务。</small>{modelGuide}</div>}
       <div className="scroll" key={page + selectedId}>
         <div className="page">
-          {home && sessions.length > 0 && <section><div className="heading"><h2>最近提问</h2><button onClick={() => setPage('history')}>全部记录 ›</button></div>{sessionList}</section>}
+          {home && sessions.length > 0 && <section><div className="heading"><h2>最近提问</h2><button disabled={chatStreaming} onClick={() => setPage('history')}>全部记录 ›</button></div>{sessionList}</section>}
           {page === 'history' && <section>
             <h1>历史记录</h1><p>成功问答和引用快照保存在本机 SQLite。</p>
             <input type="search" aria-label="搜索历史标题" placeholder="搜索历史标题" value={search} onChange={e => setSearch(e.target.value)}/>
-            {!selectedId ? <p>请选择知识库查看历史。</p> : sessionList}
-            {!sessions.some(s => matches(s.title || '未命名对话')) && <p>暂无匹配的对话。</p>}
+            {selectedId && sessionList}
+            {!loading && !loadError && (!selectedId ? <p>请选择知识库查看历史。</p> :
+              !sessions.some(s => matches(s.title || '未命名对话')) && <p>{sessions.length ? '暂无匹配的对话。' : '还没有历史记录。'}</p>)}
           </section>}
           {conversation && messageView}
           {(home || page === 'documents') && <section className="documents">
             {page === 'documents' && <input type="search" aria-label="搜索文档名" placeholder="搜索文档名" value={search} onChange={e => setSearch(e.target.value)}/>}
             <div className="panel-heading">
               <div><h2>文档与索引</h2>{!home && <p>支持 Markdown、TXT、DOCX、可复制文本 PDF。</p>}</div>
-              <small>{statusText[indexStatus?.status || 'not_indexed'] || indexStatus?.status}</small>
-              {home && <button onClick={() => setPage('documents')}>管理文档 ›</button>}
+              {indexStatus && <small>{statusText[indexStatus.status] || indexStatus.status}</small>}
+              {home && <button disabled={chatStreaming} onClick={() => setPage('documents')}>管理文档 ›</button>}
             </div>
             <div className="inline-actions">
               <label className="upload-button">上传资料（可多选）
                 <input type="file" accept=".md,.markdown,.txt,.docx,.pdf" multiple onChange={upload} disabled={!selectedId || busy}/>
               </label>
-              {indexableDocumentIds.length > 0 && <button onClick={() => indexDocuments(indexableDocumentIds)} disabled={busy}>
-                全部开始索引（{indexableDocumentIds.length}）
+              {indexableDocuments.length > 0 && <button onClick={() => indexDocuments(indexableDocuments)} disabled={busy}>
+                全部开始索引（{indexableDocuments.length}）
               </button>}
             </div>
             {indexProgress && <section className="index-progress" aria-live="polite"><strong>{indexProgressText}</strong>{indexProgress.currentFilename && <small>当前：{indexProgress.currentFilename}</small>}<progress aria-label="索引进度" value={indexProgress.completed} max={indexProgress.total}/>{indexProgress.failures > 0 && <small className="error-text">失败：{indexProgress.failures} 份</small>}</section>}
-            {!selectedId ? <p className="empty-state">先创建或选择一个知识库。</p> :
+            {!selectedId ? !loading && !loadError && <p className="empty-state">先创建或选择一个知识库。</p> :
               <ul className="document-list">{documents.filter(d => home || matches(d.original_filename)).slice(0, home ? 5 : undefined).map(doc =>
                 <li key={doc.id}>
                   <Icon name="file"/>
@@ -298,12 +340,12 @@ function App() {
                     {doc.task.error_message && <small className="error-text">{doc.task.error_message}</small>}
                   </div>
                   <div className="inline-actions">
-                    {indexableDocumentIds.includes(doc.id) && <button onClick={() => indexDocuments([doc.id])} disabled={busy}>开始索引</button>}
+                    {canIndex(doc) && <button onClick={() => indexDocuments([doc])} disabled={busy}>{doc.status === 'failed' ? '重试索引' : '开始索引'}</button>}
                     {!home && <button className="text-button danger" onClick={() => removeDocument(doc.id)} disabled={busy}>删除</button>}
                   </div>
                 </li>)}
               </ul>}
-            {selectedId && !documents.length && <p className="empty-state">还没有资料。上传后再手动索引。</p>}
+            {selectedId && !loading && !loadError && !documents.length && <p className="empty-state">还没有资料。上传后再手动索引。</p>}
             {!home && documents.length > 0 && !documents.some(d => matches(d.original_filename)) && <p>没有匹配的文档。</p>}
           </section>}
 

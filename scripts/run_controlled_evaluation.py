@@ -29,13 +29,7 @@ async def collect_events(answer_service: GroundedAnswerService, knowledge_base_i
     return [event async for event in answer_service.stream_events(knowledge_base_id, question, candidates=candidates)]
 
 
-def build_services(work_dir: Path):
-    settings = Settings(
-        data_dir=work_dir / "data",
-        qdrant_path=work_dir / "qdrant",
-        embedding_model_dir=ROOT / "models" / "multilingual-e5-small",
-    )
-    index = QdrantChunkIndex(settings, collection_name="controlled_evaluation")
+def build_services(settings: Settings, index: QdrantChunkIndex):
     lifecycle = DocumentLifecycleService(settings, index)
     embeddings = MultilingualE5EmbeddingEngine(settings)
     indexing = DocumentIndexingService(lifecycle, index, embeddings)
@@ -61,11 +55,18 @@ def build_services(work_dir: Path):
 def evaluation_workspace():
     """在删除 Windows 临时目录前释放嵌入式 Qdrant 的 SQLite 文件句柄。"""
     with tempfile.TemporaryDirectory(prefix="evidence-rag-eval-") as temporary:
-        settings, knowledge_base_id, retriever = build_services(Path(temporary))
+        work_dir = Path(temporary)
+        settings = Settings(
+            data_dir=work_dir / "data",
+            qdrant_mode="local",
+            qdrant_path=work_dir / "qdrant",
+            embedding_model_dir=ROOT / "models" / "multilingual-e5-small",
+        )
+        index = QdrantChunkIndex(settings, collection_name="controlled_evaluation")
         try:
-            yield settings, knowledge_base_id, retriever
+            yield build_services(settings, index)
         finally:
-            retriever.index.close()
+            index.close()
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -99,12 +100,13 @@ def main() -> None:
             if answer_service:
                 events = asyncio.run(collect_events(answer_service, knowledge_base_id, case.question, hybrid))
                 observation, answer_row = observation_from_events(case.id, events)
-                # Use the service's verified citation labels and timing boundaries.
-                # It may filter untrusted evidence or refuse after inspecting candidates.
-                answer_row.pop("retrieved_documents")
-                answer_row.pop("retrieval_ms")
-                row.update(answer_row)
-                generation_observations.append(replace(observation, retrieved_documents=tuple(row["retrieved_documents"]), retrieval_ms=hybrid_ms, total_ms=observation.total_ms + hybrid_ms + embedding_ms))
+                # 生成复用了候选，补回检索和向量化时间，使落盘观测与重新评分一致。
+                total_ms = answer_row["total_ms"] + hybrid_ms + embedding_ms
+                row = {**answer_row, **row, "total_ms": total_ms}
+                generation_observations.append(replace(
+                    observation, retrieved_documents=tuple(row["retrieved_documents"]),
+                    retrieval_ms=hybrid_ms, total_ms=total_ms,
+                ))
             hybrid_rows.append(row)
         write_jsonl(args.output_dir / "vector-observations.jsonl", vector_rows)
         write_jsonl(args.output_dir / "hybrid-observations.jsonl", hybrid_rows)

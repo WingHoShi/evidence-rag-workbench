@@ -177,7 +177,7 @@ def test_delete_document_removes_owned_copy_and_requests_vector_cleanup(app) -> 
 def test_retry_creates_a_new_queued_parse_task_after_failure(app) -> None:
     knowledge_base = create_knowledge_base(app, "重试测试")
     document = upload(app, knowledge_base["id"], "source.txt", b"abc").json()
-    app.state.services.database.fail_indexing(knowledge_base["id"], document["id"], "解析器暂不可用")
+    app.state.services.database.finish_indexing(knowledge_base["id"], document, "解析器暂不可用")
 
     retry = request(
         app,

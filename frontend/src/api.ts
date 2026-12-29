@@ -12,16 +12,24 @@ export type IndexStatus = { status: string; embedding_model: string; last_indexe
 export type Citation = { label: string; original_filename: string; locator: string | null; quoted_text: string }
 export type ChatMessage = { id?: string; role: 'user' | 'assistant'; content: string; citations: Citation[] }
 export type ChatSession = { id: string; title: string | null; message_count: number; updated_at: string }
-type ApiError = { detail?: string }
 export type ModelConfigStatus = { configured: boolean; base_url: string; model: string; source: 'file' | 'environment' | 'none' }
 export type ModelConfigInput = { base_url: string; model: string; api_key?: string }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init)
+async function requestResponse(path: string, init?: RequestInit) {
+  const response = await fetch(path, init).catch(error => {
+    if (init?.signal?.aborted) throw error
+    throw new Error('无法连接本地服务，请检查服务是否已启动。')
+  })
   if (!response.ok) {
-    const body = (await response.json().catch(() => ({}))) as ApiError
-    throw new Error(body.detail || `请求失败（${response.status}）`)
+    const body = await response.json().catch(() => null)
+    if (typeof body?.detail === 'string') throw new Error(body.detail)
+    throw new Error(response.status === 422 ? '请求参数无效，请检查输入。' : `请求失败（${response.status}）`)
   }
+  return response
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init)
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
@@ -51,11 +59,8 @@ export type StreamEvent =
   | { event: 'error'; data: { message: string } }
 
 export async function streamAnswer(knowledgeBaseId: string, payload: { question: string; top_k: number; session_id?: string }, onEvent: (event: StreamEvent) => void, signal?: AbortSignal) {
-  const response = await fetch(`/api/knowledge-bases/${knowledgeBaseId}/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal })
-  if (!response.ok || !response.body) {
-    const body = (await response.json().catch(() => ({}))) as ApiError
-    throw new Error(body.detail || '问答请求未成功建立')
-  }
+  const response = await requestResponse(`/api/knowledge-bases/${knowledgeBaseId}/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal })
+  if (!response.body) throw new Error('问答请求未成功建立')
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''

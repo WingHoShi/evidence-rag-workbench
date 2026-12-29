@@ -39,6 +39,71 @@ async function askQuestion() {
 describe('App', () => {
   afterEach(() => vi.clearAllMocks())
 
+  it('keeps documents available when history fails and retries the failed load', async () => {
+    configureKnowledgeBase([{ id: 'a', original_filename: 'a.md', size_bytes: 10, status: 'queued', task: { status: 'queued', error_message: null } }])
+    apiMock.listSessions.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([{ id: 's', title: '已恢复的会话', message_count: 2 }])
+    render(<App />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('历史记录加载失败')
+    expect(screen.getByText('a.md')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }))
+    expect(await screen.findByText('已恢复的会话')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('does not let a late initial response erase a newly saved session', async () => {
+    configureKnowledgeBase()
+    let resolve!: (items: unknown[]) => void
+    apiMock.listSessions.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+      .mockResolvedValueOnce([{ id: 's', title: '最新会话', message_count: 2 }])
+    streamAnswerMock.mockImplementationOnce(async (_kb, _payload, onEvent) => {
+      onEvent({ event: 'delta', data: { text: '回答' } })
+      onEvent({ event: 'done', data: { session_id: 's', citation_labels: [] } })
+    })
+    render(<App />)
+    await waitFor(() => expect(apiMock.listSessions).toHaveBeenCalledOnce())
+    expect(screen.queryByText(/还没有资料/)).toBeNull()
+    await askQuestion()
+    await act(async () => resolve([]))
+    fireEvent.click(screen.getByRole('button', { name: '历史记录' }))
+    expect(await screen.findByText('最新会话')).toBeInTheDocument()
+  })
+
+  it('submits with Ctrl+Enter outside composition and never auto-loads model images', async () => {
+    configureKnowledgeBase()
+    streamAnswerMock.mockImplementationOnce(async (_kb, _payload, onEvent) => {
+      onEvent({ event: 'sources', data: { sources: [{ label: 'S1', original_filename: 'a.md' }] } })
+      onEvent({ event: 'delta', data: { text: '**依据 [S1]** ![示例图](https://example.invalid/pixel)' } })
+      onEvent({ event: 'done', data: { session_id: 's', citation_labels: ['S1'] } })
+    })
+    localStorage.setItem('evidence-rag-top-k', '99')
+    render(<App />)
+    localStorage.removeItem('evidence-rag-top-k')
+    const input = screen.getByRole('textbox', { name: '问题' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '问题' } })
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true, isComposing: true })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(streamAnswerMock).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(await screen.findByRole('button', { name: '[S1]' })).toBeInTheDocument()
+    expect(streamAnswerMock.mock.calls[0][1].top_k).toBe(5)
+    expect(screen.getByText('示例图')).toBeInTheDocument()
+    expect(screen.queryByRole('img')).toBeNull()
+  })
+
+  it('counts failed documents as processed but never as successful', async () => {
+    configureKnowledgeBase(['a', 'b'].map(id => ({
+      id, original_filename: id + '.md', size_bytes: 1, status: 'queued', task: { status: 'queued', error_message: null },
+    })))
+    apiMock.indexDocument.mockRejectedValueOnce(new Error('解析失败')).mockResolvedValueOnce({})
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '全部开始索引（2）' }))
+    expect(await screen.findByText('索引成功 1 / 2')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveValue(2)
+    expect(screen.getByText(/a.md：解析失败/)).toBeInTheDocument()
+  })
+
   it('keeps an oversized question editable without starting a stream', async () => {
     configureKnowledgeBase()
     render(<App />)

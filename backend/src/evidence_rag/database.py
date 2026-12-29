@@ -95,6 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_version ON document_tasks(document_version_
 CREATE INDEX IF NOT EXISTS idx_sessions_library ON chat_sessions(knowledge_base_id);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_citations_message ON citation_snapshots(message_id);
+CREATE INDEX IF NOT EXISTS idx_citations_version ON citation_snapshots(document_version_id);
 """
 
 
@@ -241,55 +242,39 @@ class Database:
                 """,
                 (task_id, version_id, created_at, created_at),
             )
-        return self.get_document(knowledge_base_id, document_id) or {}
+            return self._get_document(connection, knowledge_base_id, document_id)
+
+    _DOCUMENT_QUERY = """
+        SELECT d.id, v.id AS version_id, v.original_filename,
+            v.sha256, v.size_bytes, v.status, v.retry_count,
+            v.created_at, v.updated_at,
+            t.id AS task_id, t.kind AS task_kind, t.status AS task_status,
+            t.attempt AS task_attempt, t.error_message AS task_error_message
+        FROM documents AS d
+        JOIN document_versions AS v ON v.document_id = d.id
+        LEFT JOIN document_tasks AS t ON t.id = (
+            SELECT id FROM document_tasks
+            WHERE document_version_id = v.id
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )
+        WHERE d.knowledge_base_id = ?
+    """
 
     def get_document(self, knowledge_base_id: str, document_id: str) -> dict | None:
-        with self.connection() as connection:
-            row = connection.execute(
-                """
-                SELECT
-                    d.id, v.id AS version_id, v.original_filename, v.storage_path,
-                    v.sha256, v.size_bytes, v.status, v.retry_count,
-                    v.created_at, v.updated_at,
-                    t.id AS task_id, t.kind AS task_kind, t.status AS task_status,
-                    t.attempt AS task_attempt, t.error_message AS task_error_message
-                FROM documents AS d
-                JOIN document_versions AS v ON v.document_id = d.id
-                LEFT JOIN document_tasks AS t ON t.id = (
-                    SELECT id FROM document_tasks
-                    WHERE document_version_id = v.id
-                    ORDER BY created_at DESC, rowid DESC LIMIT 1
-                )
-                WHERE d.id = ? AND d.knowledge_base_id = ?
-                ORDER BY v.version_number DESC
-                LIMIT 1
-                """,
-                (document_id, knowledge_base_id),
-            ).fetchone()
+        with self.connection() as db:
+            return self._get_document(db, knowledge_base_id, document_id)
+
+    def _get_document(self, db: sqlite3.Connection, knowledge_base_id: str, document_id: str) -> dict | None:
+        row = db.execute(
+            self._DOCUMENT_QUERY + " AND d.id = ? ORDER BY v.version_number DESC LIMIT 1",
+            (knowledge_base_id, document_id),
+        ).fetchone()
         return self._document_from_row(row) if row else None
 
     def list_documents(self, knowledge_base_id: str) -> list[dict]:
-        with self.connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT d.id, v.id AS version_id, v.original_filename, v.storage_path,
-                    v.sha256, v.size_bytes, v.status, v.retry_count,
-                    v.created_at, v.updated_at,
-                    t.id AS task_id, t.kind AS task_kind, t.status AS task_status,
-                    t.attempt AS task_attempt, t.error_message AS task_error_message
-                FROM documents AS d
-                JOIN document_versions AS v ON v.document_id = d.id
-                LEFT JOIN document_tasks AS t ON t.id = (
-                    SELECT id FROM document_tasks
-                    WHERE document_version_id = v.id
-                    ORDER BY created_at DESC, rowid DESC LIMIT 1
-                )
-                WHERE d.knowledge_base_id = ?
-                ORDER BY d.created_at
-                """,
-                (knowledge_base_id,),
-            ).fetchall()
-        return [self._document_from_row(row) for row in rows]
+        with self.connection() as db:
+            rows = db.execute(self._DOCUMENT_QUERY + " ORDER BY d.created_at", (knowledge_base_id,))
+            return [self._document_from_row(row) for row in rows]
 
     def list_tasks(self, knowledge_base_id: str, document_id: str) -> list[dict] | None:
         document = self.get_document(knowledge_base_id, document_id)
@@ -343,18 +328,19 @@ class Database:
                 """,
                 (str(uuid4()), version["id"], retry_count, updated_at, updated_at),
             )
-        return self.get_document(knowledge_base_id, document_id)
+            return self._get_document(connection, knowledge_base_id, document_id)
 
-    def delete_document(self, knowledge_base_id: str, document_id: str) -> dict | None:
-        document = self.get_document(knowledge_base_id, document_id)
-        if not document:
-            return None
+    def delete_document(self, knowledge_base_id: str, document_id: str) -> None:
         with self.connection() as connection:
             connection.execute(
                 "DELETE FROM documents WHERE id = ? AND knowledge_base_id = ?",
                 (document_id, knowledge_base_id),
             )
-        return document
+            connection.execute(
+                """DELETE FROM index_states WHERE knowledge_base_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM documents WHERE knowledge_base_id = ?)""",
+                (knowledge_base_id, knowledge_base_id),
+            )
 
     def delete_knowledge_base(self, knowledge_base_id: str) -> bool:
         with self.connection() as connection:
@@ -425,12 +411,14 @@ class Database:
                     INSERT INTO citation_snapshots (
                         id, message_id, document_version_id, chunk_id, original_filename, label, locator,
                         quoted_text, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, (SELECT id FROM document_versions WHERE id = ? AND knowledge_base_id = ?),
+                              ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(uuid4()),
                         answer_message_id,
                         citation.get("document_version_id"),
+                        knowledge_base_id,
                         citation.get("chunk_id"),
                         citation.get("original_filename"),
                         citation["label"],
@@ -498,17 +486,24 @@ class Database:
             )
         return messages
 
-    def recover_interrupted_indexes(self) -> None:
+    def recover_interrupted_indexes(self) -> list[tuple[str, str]]:
         # 单进程部署，启动时上次遗留的运行中任务已无执行者。
         with self.connection() as db:
             timestamp = now()
+            db.execute(
+                """UPDATE index_states SET status='failed', updated_at=?
+                   WHERE status IN ('indexing','rebuilding') OR knowledge_base_id IN (
+                       SELECT knowledge_base_id FROM document_versions WHERE status='running'
+                   )""", (timestamp,),
+            )
             for table in ("document_tasks", "document_versions"):
                 db.execute(
                     f"UPDATE {table} SET status='failed', error_message=?, updated_at=? WHERE status='running'",
                     ("索引已中断，请重试", timestamp),
                 )
-            db.execute("UPDATE index_states SET status='failed', updated_at=? WHERE status IN ('indexing','rebuilding')",
-                       (timestamp,))
+            return [(row[0], row[1]) for row in db.execute(
+                "SELECT knowledge_base_id, id FROM document_versions WHERE status='failed'"
+            )]
 
     def start_indexing(self, knowledge_base_id: str, document_id: str) -> dict | None:
         document = self.get_document(knowledge_base_id, document_id)
@@ -533,54 +528,34 @@ class Database:
                 """,
                 (updated_at, document["task"]["id"]),
             )
-        return self.get_document(knowledge_base_id, document_id)
+            return self._get_document(connection, knowledge_base_id, document_id)
 
-    def complete_indexing(self, knowledge_base_id: str, document_id: str) -> dict | None:
-        document = self.get_document(knowledge_base_id, document_id)
-        if document is None:
-            return None
+    def finish_indexing(self, knowledge_base_id: str, document: dict, error_message: str | None = None,
+                        *, rebuilding: bool = False) -> dict:
+        status = "failed" if error_message is not None else "completed"
         updated_at = now()
-        with self.connection() as connection:
-            connection.execute(
-                """
-                UPDATE document_versions
-                SET status = 'completed', error_message = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (updated_at, document["version_id"]),
-            )
-            connection.execute(
-                """
-                UPDATE document_tasks
-                SET status = 'completed', error_message = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (updated_at, document["task"]["id"]),
-            )
-        return self.get_document(knowledge_base_id, document_id)
+        with self.connection() as db:
+            for table, row_id in (("document_versions", document["version_id"]),
+                                  ("document_tasks", document["task"]["id"])):
+                db.execute(
+                    f"UPDATE {table} SET status = ?, error_message = ?, updated_at = ? WHERE id = ?",
+                    (status, error_message, updated_at, row_id),
+                )
+            if not rebuilding:
+                db.execute(
+                    """UPDATE index_states SET status = ?, updated_at = ?,
+                       last_indexed_at = COALESCE(?, last_indexed_at) WHERE knowledge_base_id = ?""",
+                    ("failed" if error_message is not None else "ready", updated_at,
+                     None if error_message is not None else updated_at, knowledge_base_id),
+                )
+            return self._get_document(db, knowledge_base_id, document["id"])
 
-    def fail_indexing(self, knowledge_base_id: str, document_id: str, error_message: str) -> None:
-        document = self.get_document(knowledge_base_id, document_id)
-        if document is None:
-            return
-        updated_at = now()
-        with self.connection() as connection:
-            connection.execute(
-                """
-                UPDATE document_versions
-                SET status = 'failed', error_message = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (error_message, updated_at, document["version_id"]),
-            )
-            connection.execute(
-                """
-                UPDATE document_tasks
-                SET status = 'failed', error_message = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (error_message, updated_at, document["task"]["id"]),
-            )
+    def completed_versions(self, knowledge_base_id: str) -> set[str]:
+        with self.connection() as db:
+            return {row[0] for row in db.execute(
+                "SELECT id FROM document_versions WHERE knowledge_base_id = ? AND status = 'completed'",
+                (knowledge_base_id,),
+            )}
 
     def get_index_state(self, knowledge_base_id: str) -> dict | None:
         with self.connection() as connection:
@@ -633,6 +608,8 @@ class Database:
         updated_at = now()
         with self.connection() as connection:
             for document in documents:
+                if document["status"] == "queued":
+                    continue
                 connection.execute(
                     """
                     UPDATE document_versions
@@ -655,7 +632,7 @@ class Database:
                         updated_at,
                     ),
                 )
-        return self.list_documents(knowledge_base_id)
+        return documents
 
     @staticmethod
     def _document_from_row(row: sqlite3.Row) -> dict:

@@ -41,12 +41,13 @@ class HybridRetriever:
         self._chunks = []
         self._bm25 = None
 
-    def _lexical_index(self, knowledge_base_id: str):
+    def _lexical_index(self, knowledge_base_id: str, versions: set[str]):
         # 单进程工作台只缓存最近一个库，索引写入后按版本重建。
         with self._cache_lock:
-            key = (knowledge_base_id, self.index.revision)
+            key = (knowledge_base_id, self.index.revision, versions)
             if key != self._cache_key:
-                chunks = self.index.list_chunks(knowledge_base_id)
+                chunks = [chunk for chunk in self.index.list_chunks(knowledge_base_id)
+                          if chunk.get("document_version_id") in versions]
                 tokens = [tokenize_for_bm25(chunk["text"]) for chunk in chunks]
                 bm25 = BM25Okapi(tokens) if any(tokens) else None
                 self._chunks, self._bm25, self._cache_key = chunks, bm25, key
@@ -57,20 +58,25 @@ class HybridRetriever:
 
     def hybrid_search(self, knowledge_base_id: str, question: str, limit: int = 5, *, query_vector: list[float] | None = None) -> list[dict]:
         candidate_limit = max(limit * 4, 20)
-        vector_results = self.vector_search(knowledge_base_id, question, candidate_limit, query_vector=query_vector)
-        chunks, bm25 = self._lexical_index(knowledge_base_id)
-        if not chunks:
+        revision = self.index.revision
+        versions = self.indexing_service.searchable_versions(knowledge_base_id)
+        if not versions:
             return []
-
-        query_tokens = set(tokenize_for_bm25(question))
-        bm25_scores = bm25.get_scores(list(query_tokens)) if bm25 else [0.0] * len(chunks)
-        valid_ids = {chunk["point_id"] for chunk in self.indexing_service.completed_chunks(knowledge_base_id, chunks)}
-        bm25_ranked = [
-            (chunk, float(score))
-            for chunk, score in zip(chunks, bm25_scores, strict=True)
-            if chunk["point_id"] in valid_ids and query_tokens.intersection(tokenize_for_bm25(chunk["text"]))
-        ]
-        bm25_ranked.sort(key=lambda item: item[1], reverse=True)
+        vector_results = self.indexing_service.search(
+            knowledge_base_id, question, candidate_limit, query_vector=query_vector, versions=versions,
+        )
+        chunks, bm25 = self._lexical_index(knowledge_base_id, versions)
+        bm25_ranked = []
+        if bm25:
+            tokens = set(tokenize_for_bm25(question))
+            known = tokens & bm25.idf.keys()
+            scores = bm25.get_scores(sorted(known))
+            for chunk, frequencies, score in zip(chunks, bm25.doc_freqs, scores, strict=True):
+                matches = known & frequencies.keys()
+                # 多字问题仅重合一个汉字（如“的”）不足以单独越过向量门槛。
+                if matches and (len(tokens) == 1 or len(matches) > 1 or next(iter(matches)).isascii()):
+                    bm25_ranked.append((chunk, float(score)))
+            bm25_ranked.sort(key=lambda item: item[1], reverse=True)
 
         candidates: dict[str, dict] = {}
         ranks: defaultdict[str, list[int]] = defaultdict(list)
@@ -95,6 +101,10 @@ class HybridRetriever:
             rrf_score = sum(1 / (self.rrf_k + rank) for rank in ranks[point_id])
             fused.append({**result, "rrf_score": rrf_score})
         fused.sort(key=lambda result: result["rrf_score"], reverse=True)
+        if revision != self.index.revision:
+            # 向量化或评分期间可能删除、重建了文档，不能沿用旧的完成状态。
+            current = self.indexing_service.searchable_versions(knowledge_base_id)
+            fused = [result for result in fused if result["document_version_id"] in current]
         return fused[:limit]
 
     def has_reliable_evidence(self, results: list[dict]) -> bool:

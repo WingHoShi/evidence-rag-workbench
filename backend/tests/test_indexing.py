@@ -318,7 +318,9 @@ def test_rebuild_continues_after_document_failure(indexed_app):
     assert response.status_code == 500
     assert "1.txt" in response.json()["detail"]
     assert {c["original_filename"] for c in indexed_app.state.indexing_service.index.list_chunks(kb["id"])} == {"0.txt", "2.txt"}
-    assert indexed_app.state.services.database.get_document(kb["id"], docs[1]["id"])["status"] == "failed"
+    failed = indexed_app.state.services.database.get_document(kb["id"], docs[1]["id"])
+    assert failed["status"] == "failed"
+    assert failed["task"]["error_message"] == "文档不包含可提取文本"
 
 
 @pytest.mark.parametrize("count", [1, 3])
@@ -346,20 +348,18 @@ def test_precomputed_query_vector_is_reused(indexed_app):
     assert engine.queries == ["sharedkeyword"]
 
 
-def test_state_update_failure_after_write_cleans_vectors(indexed_app, monkeypatch):
+def test_state_update_failure_after_write_cleans_vectors(indexed_app):
     kb = create_knowledge_base(indexed_app, "state-error")
     doc = upload(indexed_app, kb["id"], "source.txt", b"state failure source")
     database = indexed_app.state.services.database
-    original = database.upsert_index_state
-    def fail_ready(*args, **kwargs):
-        if args[3] == "ready":
-            raise RuntimeError("database failure")
-        return original(*args, **kwargs)
-    monkeypatch.setattr(database, "upsert_index_state", fail_ready)
+    with database.connection() as db:
+        db.execute("""CREATE TRIGGER fail_ready BEFORE UPDATE ON index_states WHEN NEW.status = 'ready'
+                      BEGIN SELECT RAISE(ABORT, 'database failure'); END""")
     response = request(indexed_app, "POST", f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/index")
     assert response.status_code == 500
     assert not indexed_app.state.indexing_service.index.list_chunks(kb["id"])
     assert database.get_document(kb["id"], doc["id"])["status"] == "failed"
+    assert database.get_index_state(kb["id"])["status"] == "failed"
 
 
 def test_startup_recovery_cleans_interrupted_vectors(indexed_app):
@@ -372,3 +372,137 @@ def test_startup_recovery_cleans_interrupted_vectors(indexed_app):
     service.recover_interrupted_indexes()
     assert not service.index.list_chunks(kb["id"])
     assert service.lifecycle.database.get_document(kb["id"], doc["id"])["status"] == "failed"
+    assert service.index_status(kb["id"])["status"] == "failed"
+
+
+def test_batch_failure_removes_earlier_points_and_retry_keeps_indices(indexed_app, monkeypatch):
+    monkeypatch.setattr("evidence_rag.indexing.INDEX_BATCH_SIZE", 2)
+    kb = create_knowledge_base(indexed_app, "batch")["id"]
+    doc = upload(indexed_app, kb, "batch.txt", b"a\n\nb\n\nc")
+    service = indexed_app.state.indexing_service
+    original = service.embedding_engine.embed_passages
+    batches = []
+
+    def embed(texts):
+        batches.append(texts)
+        if len(batches) == 2:
+            raise RuntimeError("interrupted")
+        return original(texts)
+
+    monkeypatch.setattr(service.embedding_engine, "embed_passages", embed)
+    url = f"/api/knowledge-bases/{kb}/documents/{doc['id']}"
+    assert request(indexed_app, "POST", url + "/index").status_code == 500
+    assert batches == [["a", "b"], ["c"]]
+    assert service.index.list_chunks(kb) == []
+    assert request(indexed_app, "POST", url + "/retry").is_success
+    assert request(indexed_app, "POST", url + "/index").is_success
+    assert sorted(c["chunk_index"] for c in service.index.list_chunks(kb)) == [0, 1, 2]
+
+
+def test_rebuild_excludes_conflicting_writes_and_does_not_duplicate_queued_tasks(indexed_app, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    kb = create_knowledge_base(indexed_app, "busy")["id"]
+    doc = upload(indexed_app, kb, "a.txt", b"state")
+    service = indexed_app.state.indexing_service
+    started, resume = Event(), Event()
+    original = service.embedding_engine.embed_passages
+
+    def embed(texts):
+        started.set()
+        assert resume.wait(5)
+        return original(texts)
+
+    monkeypatch.setattr(service.embedding_engine, "embed_passages", embed)
+    base = f"/api/knowledge-bases/{kb}"
+    url = f"{base}/documents/{doc['id']}"
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(service.rebuild_knowledge_base, kb)
+        try:
+            assert started.wait(5)
+            assert service.index_status(kb)["status"] == "rebuilding"
+            for method, path in (("POST", base + "/rebuild-index"), ("DELETE", base), ("DELETE", url),
+                                 ("POST", url + "/index")):
+                assert request(indexed_app, method, path).status_code == 409
+        finally:
+            resume.set()
+        assert pending.result()["status"] == "ready"
+    assert [t["status"] for t in service.lifecycle.list_tasks(kb, doc["id"])] == ["completed"]
+    assert request(indexed_app, "DELETE", url).is_success
+    assert service.index_status(kb)["status"] == "not_indexed"
+    assert service.rebuild_knowledge_base(kb)["status"] == "not_indexed"
+
+
+def test_failed_index_state_still_blocks_mixed_models_and_dimensions(indexed_app):
+    from evidence_rag.lifecycle import LifecycleError
+
+    kb = create_knowledge_base(indexed_app, "mixed")["id"]
+    doc = upload(indexed_app, kb, "ok.txt", b"state")
+    bad = upload(indexed_app, kb, "empty.txt", b" ")
+    service = indexed_app.state.indexing_service
+    service.index_document(kb, doc["id"])
+    with pytest.raises(LifecycleError, match="提取文本"):
+        service.index_document(kb, bad["id"])
+    service.embedding_engine.dimension += 1
+    with pytest.raises(LifecycleError, match="重建"):
+        service.search(kb, "state")
+    with pytest.raises(LifecycleError, match="维度"):
+        service.rebuild_knowledge_base(kb)
+    assert service.lifecycle.database.completed_versions(kb) == {doc["version_id"]}
+    assert len(service.index.list_chunks(kb)) == 1
+    service.embedding_engine = FakeEmbeddingEngine("new")
+    with pytest.raises(LifecycleError, match="重建"):
+        service.index_document(kb, bad["id"])
+
+
+def test_empty_library_skips_embedding_and_cached_search_only_tokenizes_question(indexed_app, monkeypatch):
+    from evidence_rag import retrieval
+
+    kb = create_knowledge_base(indexed_app, "中文")["id"]
+    retriever = indexed_app.state.retriever
+    assert retriever.hybrid_search(kb, "空库") == []
+    assert retriever.indexing_service.embedding_engine.queries == []
+    doc = upload(indexed_app, kb, "state.md", "\ufeff# 恢复\n排课的检查点".encode())
+    retriever.indexing_service.index_document(kb, doc["id"])
+    retriever.min_vector_score = 2
+    assert not retriever.has_reliable_evidence(retriever.hybrid_search(kb, "今日的天气"))
+    calls = []
+    original = retrieval.tokenize_for_bm25
+    monkeypatch.setattr(retrieval, "tokenize_for_bm25", lambda text: calls.append(text) or original(text))
+    results = retriever.hybrid_search(kb, "排课")
+    assert retriever.has_reliable_evidence(results)
+    assert results[0]["locator"] == "heading: 恢复"
+    assert calls == ["排课"]
+
+
+def test_invalid_embedding_dimension_is_never_cached(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    engine = MultilingualE5EmbeddingEngine(Settings(embedding_model_dir=tmp_path))
+    (tmp_path / "model.safetensors").touch()
+    download = Mock(return_value=str(tmp_path))
+    monkeypatch.setattr("evidence_rag.indexing.snapshot_download", download)
+    model = Mock()
+    model.get_sentence_embedding_dimension.side_effect = [1, 384]
+    monkeypatch.setattr("evidence_rag.indexing.SentenceTransformer", Mock(return_value=model))
+    with pytest.raises(RuntimeError, match="维度"):
+        engine._get_model()
+    assert engine._get_model() is model
+    assert download.called
+
+
+def test_delete_during_hybrid_search_excludes_stale_vector_hit(indexed_app, monkeypatch):
+    kb = create_knowledge_base(indexed_app, "concurrent-delete")["id"]
+    doc = upload(indexed_app, kb, "a.txt", b"state")
+    service = indexed_app.state.indexing_service
+    service.index_document(kb, doc["id"])
+    original = service.index.search
+
+    def search(*args):
+        results = original(*args)
+        service.lifecycle.delete_document(kb, doc["id"])
+        return results
+
+    monkeypatch.setattr(service.index, "search", search)
+    assert indexed_app.state.retriever.hybrid_search(kb, "state") == []

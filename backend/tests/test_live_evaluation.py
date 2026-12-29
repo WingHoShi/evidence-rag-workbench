@@ -70,3 +70,17 @@ def test_refusal_without_retrieval_observation_is_not_scored_as_a_miss():
     assert report["retrieval_observed_case_count"] == 0
     assert report["recall_at_5"] is None
     assert report["false_refusal_count"] == 1
+
+
+def test_live_summary_handles_unobserved_retrieval_and_refusal_only_cases():
+    from evidence_rag.evaluation import GoldCase, evaluate
+    from scripts.run_live_acceptance import render_summary
+
+    case = GoldCase("one", "question", (), True)
+    observation, row = observation_from_events("one", [
+        ("done", {"citation_labels": [], "retrieval_ms": 2, "generation_ms": None, "total_ms": 3}),
+    ])
+    summary = render_summary(evaluate([case], [observation]), [row])
+    assert "Hit@5：未观测" in summary
+    assert "引用命中率：未观测" in summary
+    assert "拒答正确性：100.00%" in summary

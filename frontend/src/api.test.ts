@@ -4,6 +4,12 @@ import { streamAnswer } from './api'
 describe('streamAnswer', () => {
   afterEach(() => vi.unstubAllGlobals())
 
+  it('shows a readable error for structured validation failures without echoing input', async () => {
+    const response = Response.json({ detail: [{ msg: 'invalid', input: 'sensitive' }] }, { status: 422 })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response))
+    await expect(streamAnswer('kb', { question: 'q', top_k: 0 }, vi.fn())).rejects.toThrow('请求参数无效，请检查输入。')
+  })
+
   it('parses split SSE blocks and requires a terminal event', async () => {
     const encoder = new TextEncoder()
     const body = new ReadableStream<Uint8Array>({

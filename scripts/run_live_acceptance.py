@@ -6,7 +6,6 @@ import argparse
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import fmean
 from typing import Any
 
 import httpx
@@ -31,15 +30,18 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def render_summary(report: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    def percent(value: float | None) -> str:
+        return f"{value:.2%}" if value is not None else "未观测"
+
     lines = [
         "# LangGraph 真实验收报告",
         "",
-        "本报告基于本机当前知识库与本地配置的模型运行；仅代表这 10 条固定验收题，不代表通用业务性能。",
+        "本报告基于本机当前知识库与本地配置的模型运行，仅代表本次验收题，不代表通用业务性能。",
         "",
         f"- 题目数：{report['case_count']}（可回答 {report['answerable_case_count']}，应拒答 {report['case_count'] - report['answerable_case_count']}）",
-        f"- Recall@5：{report['recall_at_5']:.2%}",
-        f"- 引用命中率：{report['citation_hit_rate']:.2%}",
-        f"- 拒答正确性：{report['refusal_accuracy']:.2%}",
+        f"- 文档命中率 Hit@5：{percent(report['recall_at_5'])}",
+        f"- 引用命中率：{percent(report['citation_hit_rate'])}",
+        f"- 拒答正确性：{percent(report['refusal_accuracy'])}",
         f"- 平均检索耗时：{report['average_retrieval_ms']:.2f} ms",
         f"- 平均生成耗时：{report['average_generation_ms']:.2f} ms" if report["average_generation_ms"] is not None else "- 平均生成耗时：无",
         f"- 平均总耗时：{report['average_total_ms']:.2f} ms",
@@ -92,7 +94,6 @@ def main() -> None:
         "generated_at": datetime.now(UTC).isoformat(),
         "knowledge_base_id": args.knowledge_base_id,
         **evaluate(cases, observations),
-        "average_total_ms": fmean(row["total_ms"] for row in rows),
     }
     write_jsonl(args.output_dir / "observations.jsonl", rows)
     (args.output_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

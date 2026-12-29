@@ -36,8 +36,44 @@ async function askQuestion() {
   })
 }
 
+function mockDialog() {
+  const prototype = HTMLDialogElement.prototype
+  const saved = Object.getOwnPropertyDescriptors(prototype)
+  prototype.showModal = function () { this.open = true }
+  prototype.close = function () { this.open = false }
+  return () => {
+    for (const key of ['showModal', 'close'] as const) {
+      if (saved[key]) Object.defineProperty(prototype, key, saved[key])
+      else Reflect.deleteProperty(prototype, key)
+    }
+  }
+}
+
 describe('App', () => {
   afterEach(() => vi.clearAllMocks())
+
+  it('keeps asking and changing the source limit available when storage is blocked', async () => {
+    configureKnowledgeBase()
+    const blocked = () => { throw new DOMException('Storage blocked', 'SecurityError') }
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(blocked)
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked)
+    const restore = mockDialog()
+    try {
+      render(<App />)
+      expect(await screen.findByText(/最多 5 个来源/)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '模型设置' }))
+      fireEvent.change(screen.getByLabelText('每次问答使用的来源数'), { target: { value: '3' } })
+      expect(screen.getByText(/仅在当前页面生效/)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+      streamAnswerMock.mockResolvedValueOnce(undefined)
+      await askQuestion()
+      expect(streamAnswerMock.mock.calls[0][1].top_k).toBe(3)
+    } finally {
+      read.mockRestore()
+      write.mockRestore()
+      restore()
+    }
+  })
 
   it('keeps documents available when history fails and retries the failed load', async () => {
     configureKnowledgeBase([{ id: 'a', original_filename: 'a.md', size_bytes: 10, status: 'queued', task: { status: 'queued', error_message: null } }])
@@ -155,7 +191,9 @@ describe('App', () => {
     expect(screen.getByRole('button', { name: '新建知识库' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: '文档与索引' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '历史记录' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '设置' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '模型设置' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '检索与问答' })).toHaveAttribute('aria-current', 'page')
+    expect(await screen.findByRole('button', { name: /验收知识库/ })).toHaveAttribute('aria-pressed', 'true')
     await waitFor(() => expect(apiMock.listKnowledgeBases).toHaveBeenCalledOnce())
   })
 
@@ -190,11 +228,8 @@ describe('App', () => {
 
     expect(await screen.findByText(/\[S1\] state\.md/)).toBeInTheDocument()
     expect(screen.queryByText(/\[S2\] unrelated\.md/)).not.toBeInTheDocument()
-    const prototype = HTMLDialogElement.prototype
-    const saved = Object.getOwnPropertyDescriptors(prototype)
+    const restore = mockDialog()
     try {
-      prototype.showModal = function () { this.open = true }
-      prototype.close = function () { this.open = false }
       fireEvent.click(screen.getByRole('button', { name: '[S1]' }))
       expect(screen.getByRole('dialog', { name: '引用快照' })).toHaveTextContent('State persistence stores checkpoints.')
       fireEvent.click(screen.getByRole('button', { name: '关闭' }))
@@ -202,10 +237,7 @@ describe('App', () => {
       fireEvent.click(screen.getByRole('button', { name: /新提问/ }))
       expect(screen.queryByText(/state\.md/)).toBeNull()
     } finally {
-      for (const key of ['showModal', 'close'] as const) {
-        if (saved[key]) Object.defineProperty(prototype, key, saved[key])
-        else Reflect.deleteProperty(prototype, key)
-      }
+      restore()
     }
   })
 
@@ -260,6 +292,7 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: '提问' }))
 
     expect(await screen.findByText('正在生成回答')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '模型设置' })).toBeDisabled()
     expect(screen.queryByText(/secret draft/)).not.toBeInTheDocument()
     const cancel = screen.getByRole('button', { name: '取消' })
     fireEvent.click(cancel)

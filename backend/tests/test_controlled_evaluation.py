@@ -56,15 +56,17 @@ def test_generation_refusal_preserves_retrieval_and_reuses_query_vector(tmp_path
     assert report["average_total_ms"] == row["total_ms"]
 
 
-def test_controlled_workspace_forces_local_index_and_closes_on_setup_failure(monkeypatch):
+def test_controlled_workspace_forces_local_index_and_closes_on_setup_failure(monkeypatch, tmp_path):
     import pytest
     from scripts import run_controlled_evaluation as controlled
 
     closed = []
     monkeypatch.setenv("EVIDENCE_RAG_QDRANT_MODE", "server")
+    monkeypatch.setenv("EVIDENCE_RAG_EMBEDDING_MODEL_DIR", str(tmp_path / "custom-model"))
 
     def fail(settings, index):
         assert settings.qdrant_mode == "local"
+        assert settings.embedding_model_dir == tmp_path / "custom-model"
         monkeypatch.setattr(index, "close", lambda: closed.append(True))
         raise RuntimeError("interrupted")
 

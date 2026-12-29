@@ -10,6 +10,7 @@ from docx import Document
 from evidence_rag.app import create_app
 from evidence_rag.indexing import (
     DocumentParser,
+    DocumentParseError,
     MultilingualE5EmbeddingEngine,
     ParsedSection,
     QdrantChunkIndex,
@@ -122,6 +123,79 @@ def test_parser_preserves_markdown_txt_docx_and_pdf_locations(tmp_path) -> None:
     assert text_sections[0].locator == "paragraph 1"
     assert docx_sections[0].heading == "Tools"
     assert pdf_sections[0].locator == "page 1"
+
+
+@pytest.mark.parametrize("extension", ["docx", "pdf"])
+def test_damaged_office_files_fail_as_input_errors(indexed_app, extension):
+    kb = create_knowledge_base(indexed_app, "damaged")["id"]
+    doc = upload(indexed_app, kb, "notes." + extension, b"not a valid document")
+    url = f"/api/knowledge-bases/{kb}/documents/{doc['id']}"
+    response = request(indexed_app, "POST", url + "/index")
+    assert response.status_code == 422
+    assert extension.upper() in response.json()["detail"]
+    task = request(indexed_app, "GET", url + "/tasks").json()[-1]
+    assert task["status"] == "failed" and task["error_message"] == response.json()["detail"]
+    assert not indexed_app.state.indexing_service.embedding_engine.passages
+
+
+def test_docx_size_checked_before_loading(tmp_path, monkeypatch):
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    path = tmp_path / "sample.docx"
+    with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("a.xml", "a" * 600)
+        archive.writestr("b.xml", "b" * 600)
+    monkeypatch.setattr("evidence_rag.indexing.MAX_DOCX_BYTES", 1024)
+    monkeypatch.setattr("evidence_rag.indexing.Document", lambda _: pytest.fail("unexpected DOCX load"))
+    with pytest.raises(DocumentParseError, match="解压"):
+        DocumentParser().parse(path)
+
+
+def test_parser_limits_pages_and_extracted_text(tmp_path, monkeypatch):
+    path = tmp_path / "sample.pdf"
+    with pymupdf.open() as pdf:
+        for _ in range(2):
+            pdf.new_page().insert_text((72, 72), "state")
+        pdf.save(path)
+    monkeypatch.setattr("evidence_rag.indexing.MAX_PDF_PAGES", 1)
+    with pytest.raises(DocumentParseError, match="页数"):
+        DocumentParser().parse(path)
+    monkeypatch.setattr("evidence_rag.indexing.MAX_PDF_PAGES", 2)
+    monkeypatch.setattr("evidence_rag.indexing.MAX_PDF_CHARS", 8)
+    with pytest.raises(DocumentParseError, match="文本"):
+        DocumentParser().parse(path)
+
+
+def test_text_parsing_preserves_boundaries_and_limits_small_paragraphs(tmp_path, monkeypatch):
+    parser = DocumentParser()
+    text = tmp_path / "notes.txt"
+    text.write_bytes(b"first\r\nline two\r\n \t\r\n\r\nsecond")
+    assert parser.parse(text) == [
+        ParsedSection("first\nline two", None, "paragraph 1"),
+        ParsedSection("second", None, "paragraph 2"),
+    ]
+    markup = tmp_path / "guide.markdown"
+    markup.write_text("intro\n# Title  \nalpha\n\nbeta", encoding="utf-8-sig")
+    assert parser.parse(markup)[1] == ParsedSection("alpha\n\nbeta", "Title", "heading: Title")
+    monkeypatch.setattr("evidence_rag.indexing.MAX_CHUNKS", 1)
+    for path in (markup, text):
+        with pytest.raises(DocumentParseError, match="片段过多"):
+            parser.parse(path)
+    with pytest.raises(DocumentParseError, match="片段过多"):
+        chunk_sections([ParsedSection("abcdefghijkl", None, "1")], chunk_size=6, overlap=0)
+
+
+def test_controlled_corpus_uses_the_same_upload_scope_as_the_app(tmp_path, monkeypatch):
+    from scripts import run_controlled_evaluation as controlled
+
+    monkeypatch.setattr(controlled, "MultilingualE5EmbeddingEngine", lambda _: FakeEmbeddingEngine())
+    settings = Settings(data_dir=tmp_path, qdrant_path=tmp_path / "vectors", qdrant_mode="local")
+    index = QdrantChunkIndex(settings)
+    try:
+        _, kb, retriever = controlled.build_services(settings, index)
+        assert len(retriever.indexing_service.searchable_versions(kb)) == 6
+    finally:
+        index.close()
 
 
 def test_chunking_preserves_section_heading_and_locator() -> None:

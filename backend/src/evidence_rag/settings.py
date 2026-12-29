@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_prefix="EVIDENCE_RAG_",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     env: Literal["development", "production", "test"] = "development"
@@ -32,7 +33,7 @@ class Settings(BaseSettings):
     qdrant_url: str | None = None
     frontend_dist_dir: Path = Path("frontend/dist")
     llm_base_url: str | None = None
-    llm_api_key: str | None = None
+    llm_api_key: str | None = Field(default=None, repr=False, exclude=True)
     llm_model: str | None = None
     model_config_path: Path = Path("runtime-config/model.json")
     retrieval_min_vector_score: float = 0.55

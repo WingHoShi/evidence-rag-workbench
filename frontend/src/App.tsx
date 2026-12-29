@@ -81,9 +81,12 @@ function App() {
   const [name, setName] = useState('')
   const [question, setQuestion] = useState('')
   const [topK, setTopK] = useState(() => {
-    const saved = Number(localStorage.getItem('evidence-rag-top-k'))
-    return Number.isInteger(saved) && saved >= 1 && saved <= 5 ? saved : 5
+    try {
+      const saved = Number(localStorage.getItem('evidence-rag-top-k'))
+      return Number.isInteger(saved) && saved >= 1 && saved <= 5 ? saved : 5
+    } catch { return 5 }
   })
+  const [temporaryLimit, setTemporaryLimit] = useState(false)
   const [busy, setBusy] = useState(false)
   const [chatStreaming, setChatStreaming] = useState(false)
   const [chatProgress, setChatProgress] = useState<ChatProgress[]>([])
@@ -230,7 +233,13 @@ function App() {
     }
   }
   function cancelChat() { chatAbortController.current?.abort() }
-  function updateTopK(value: number) { setTopK(value); localStorage.setItem('evidence-rag-top-k', String(value)) }
+  function updateTopK(value: number) {
+    setTopK(value)
+    try {
+      localStorage.setItem('evidence-rag-top-k', String(value))
+      setTemporaryLimit(false)
+    } catch { setTemporaryLimit(true) }
+  }
   const indexableDocuments = documents.filter(canIndex)
   const indexProgressText = indexProgress && (indexProgress.active ? `正在索引 ${indexProgress.completed} / ${indexProgress.total}（${Math.round(indexProgress.completed / indexProgress.total * 100)}%）` : `索引成功 ${indexProgress.completed - indexProgress.failures} / ${indexProgress.total}`)
 
@@ -267,7 +276,7 @@ function App() {
         <button key="chat-submit" className="send" aria-label="提问" title="提问（Ctrl / ⌘ + Enter）" disabled={!selectedId || busy || !question.trim()}><Icon name="send" /></button>}
     </div>
   </form>
-  const modelGuide = page === 'workbench' && modelConfigured === false && <div className="notice">尚未配置生成模型。你可以先管理文档，或<button className="text-button" onClick={() => setSettingsOpen(true)}>前往设置自己的 API</button>。</div>
+  const modelGuide = page === 'workbench' && modelConfigured === false && <div className="notice">尚未配置生成模型。你可以先管理文档，或<button className="text-button" disabled={chatStreaming} onClick={() => setSettingsOpen(true)}>前往设置自己的 API</button>。</div>
   const sessionList = <ul className="session-list">{sessions.filter(s => home || matches(s.title || '未命名对话')).slice(0, home ? 3 : undefined).map(session =>
     <li key={session.id}><button disabled={busy} className={session.id === activeSessionId ? 'session-active' : ''} onClick={() => openSession(session.id)}>
       <Icon name="chat"/><span>{session.title || '未命名对话'}</span><small>{session.message_count} 条消息</small>
@@ -276,18 +285,18 @@ function App() {
     <aside className="sidebar">
       <div className="brand"><Icon name="file"/>Evidence Studio</div>
       <nav aria-label="主导航">
-        <button disabled={chatStreaming} className={page === 'workbench' ? 'active' : ''} onClick={() => setPage('workbench')}><Icon name="chat"/>检索与问答</button>
-        <button disabled={chatStreaming} className={page === 'history' ? 'active' : ''} onClick={() => setPage('history')}><Icon name="history"/>历史记录</button>
-        <button disabled={chatStreaming} className={page === 'documents' ? 'active' : ''} onClick={() => setPage('documents')}><Icon name="file"/>文档与索引</button>
+        <button disabled={chatStreaming} aria-current={page === 'workbench' ? 'page' : undefined} onClick={() => setPage('workbench')}><Icon name="chat"/>检索与问答</button>
+        <button disabled={chatStreaming} aria-current={page === 'history' ? 'page' : undefined} onClick={() => setPage('history')}><Icon name="history"/>历史记录</button>
+        <button disabled={chatStreaming} aria-current={page === 'documents' ? 'page' : undefined} onClick={() => setPage('documents')}><Icon name="file"/>文档与索引</button>
       </nav>
       <section aria-label="知识库列表" className="libraries"><h2>知识库</h2>
-        {knowledgeBases.map(kb => <button key={kb.id} disabled={busy} className={kb.id === selectedId ? 'active' : ''}
+        {knowledgeBases.map(kb => <button key={kb.id} disabled={busy} aria-pressed={kb.id === selectedId}
           onClick={() => { if (selectedId !== kb.id) { start(); setSelectedId(kb.id) } else setPage('workbench') }}>
           <Icon name="folder"/><span>{kb.name}</span><small>{kb.document_count}</small>
         </button>)}
         <button disabled={busy} aria-label="新建知识库" onClick={() => setCreating(true)}>＋　新建知识库</button>
       </section>
-      <button className="settings" aria-label="设置" onClick={() => setSettingsOpen(true)}><Icon name="settings"/>模型设置</button>
+      <button className="settings" disabled={chatStreaming} onClick={() => setSettingsOpen(true)}><Icon name="settings"/>模型设置</button>
     </aside>
     <section className="content">
       <header><span>工作空间　 /　 {activeKnowledgeBase?.name || '可信知识库工作台'}</span>
@@ -302,7 +311,7 @@ function App() {
         {chatProgress.map((item, index) => <li key={`${item.stage}-${index}`}><span>{item.message}</span>{item.count_scope && <small>{item.count_scope}</small>}</li>)}
       </ol>}
       {home && <div className="hub"><h1 aria-label="可信知识库工作台">检索与问答</h1>{composer}
-        <small>问答时，问题和选中片段会发送给配置的模型服务。</small>{modelGuide}</div>}
+        <small>生成回答时，问题、选中片段及其文件名和章节会发送给模型服务。追问还会附带最近两次提问。</small>{modelGuide}</div>}
       <div className="scroll" key={page + selectedId}>
         <div className="page">
           {home && sessions.length > 0 && <section><div className="heading"><h2>最近提问</h2><button disabled={chatStreaming} onClick={() => setPage('history')}>全部记录 ›</button></div>{sessionList}</section>}
@@ -361,6 +370,7 @@ function App() {
             {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value} 条</option>)}
           </select>
         </label>
+        {temporaryLimit && <p role="status">浏览器无法保存来源数，本次更改仅在当前页面生效。</p>}
         <dl>
           <div><dt>Embedding</dt><dd>{indexStatus?.embedding_model || '选择知识库后显示'}</dd></div>
           <div><dt>回答策略</dt><dd>严格依据来源；无可靠证据拒答</dd></div>

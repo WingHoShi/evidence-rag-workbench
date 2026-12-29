@@ -63,7 +63,7 @@ export default function ModelSettings({ onConfigured }: { onConfigured?: () => v
         <div className="inline-actions"><button type="submit">保存配置</button><button type="button" onClick={() => void submit(true)}>测试连接（可能计费）</button></div>
       </fieldset>
     </form>
-    <p>保存配置不调用模型；主动测试连接及实际问答可能产生 API 费用。问答时问题和选中片段会发送给模型服务商。</p>
+    <p>保存配置不调用模型。主动测试连接及实际问答可能产生 API 费用。生成回答时，模型服务商会收到问题、片段、文件名和章节。追问还会附带同一会话最近两次提问，每次最多 240 字。</p>
     {notice && <p role="status" className="notice">{notice}</p>}
   </section>
 }

@@ -4,7 +4,7 @@
 
 本页区分代码测试、历史本机观测和当前真实模型验收，不把不同范围的结果拼成整体准确率。
 
-## 本轮配置与快捷启动回归
+## 2026-10-18 配置与快捷启动回归
 
 2026-10-18，快捷启动与模型配置功能回归：后端 **93 项**、前端 **10 项**测试通过，TypeScript 检查及前端生产构建通过。新增覆盖模型配置持久化、环境回退、请求快照、地址切换密钥保护、跨站拒绝、错误脱敏，以及网页保存/主动连接测试交互。真实模型 HTTP 调用使用 MockTransport，不消耗 API 额度。
 
@@ -29,7 +29,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/tests/start-proj
 复跑测试（先完成开发依赖安装）：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest
+$oldDataDir = $env:EVIDENCE_RAG_DATA_DIR
+try {
+    $env:EVIDENCE_RAG_DATA_DIR = '.pytest-isolated'
+    .\.venv\Scripts\python.exe -m pytest
+} finally {
+    $env:EVIDENCE_RAG_DATA_DIR = $oldDataDir
+}
 npm --prefix frontend test
 npm --prefix frontend run build
 ```
@@ -40,7 +46,7 @@ npm --prefix frontend run build
 
 [`controlled_docs`](../evaluation/controlled_docs/) 为明确标记的虚构材料，[`gold_cases.jsonl`](../evaluation/gold_cases.jsonl) 包含中英文、跨段、无依据与材料指令等场景，可用于比较纯向量检索和 BM25 + RRF。
 
-2026-09-11 的历史本机记录：文档命中指标 `1.0`、引用命中率约 `61.76%`、拒答正确性 `65%`，平均检索约 `16.75 ms`、平均生成约 `2447.69 ms`。原始观测位于本机忽略目录 `data/evaluation/2026-09-11-generation-merged/`，不随公共仓库分发；当前环境需要自行复测。
+2026-09-11 的历史本机记录：文档命中指标 `1.0`、引用命中率约 `61.76%`、拒答正确性 `65%`，平均检索约 `16.75 ms`、平均生成约 `2447.69 ms`。旧脚本曾把所有候选来源计为引用，不能用历史数字推断当前回答的实际引用质量。原始观测位于本机忽略目录 `data/evaluation/2026-09-11-generation-merged/`，不随公共仓库分发，当前环境需要自行复测。
 
 2026-12-26 在原有 6 篇受控文档上重新运行这 40 题，只测检索，没有请求生成模型。纯向量 Hit@5 和平均文档召回均为 `100%`，MRR@5 为 `0.848`、nDCG@5 为 `0.886`，平均/P50/P95 检索耗时为 `19.43/17.97/28.39 ms`；BM25 + RRF 的 Hit@5 和平均文档召回均为 `100%`，MRR@5 为 `0.875`、nDCG@5 为 `0.907`，平均/P50/P95 为 `17.55/17.03/22.08 ms`。这是 40 题、34 道可答题的本机检索结果，与 2026-09 的历史生成结果分开记录。
 
@@ -52,7 +58,8 @@ npm --prefix frontend run build
 
 ## 指标怎样解释
 
-- **文档命中**：当前代码命名为 `recall_at_5`，按每道可答题是否命中至少一个预期文档计算，更接近文档级 Hit@5，不是对全部相关 Chunk 计算的标准 Recall。
+- **文档命中**：`document_hit_rate_at_5`（兼容旧字段 `recall_at_5`）按有检索观测的可答题中，至少命中一篇预期文档的题目占比计算。受控脚本记录前五个片段的文件名，评分时按首次出现顺序去重，不补取后续片段。
+- **文档召回与排序**：`mean_document_recall_at_5` 对每道可答题命中预期文档的比例取平均。MRR@5 看首篇相关文档的倒数排名，nDCG@5 同时考虑多篇相关文档的排名。
 - **引用命中**：回答实际引用中是否出现预期文档；不是逐句忠实性或结论事实正确性的完整检查。
 - **拒答正确性**：所有题中，实际拒答/作答是否与预期一致，分母不只是应拒答题；既要检查无依据硬答，也要检查错误拒答。
 - **耗时**：受控评测每题只计算一次问题向量，`embedding_ms` 单列，`retrieval_ms` 只计对应检索过程。启用生成后的 `total_ms` 包括向量化、混合检索和问答阶段，观测文件和汇总报告使用同一口径。实时验收的 `retrieval_ms` 包含问题向量化。
@@ -71,9 +78,9 @@ npm --prefix frontend run build
 .\.venv\Scripts\python.exe scripts/run_controlled_evaluation.py
 ```
 
-会使用真实本地 Embedding，首次可能下载模型，在临时工作空间建立评测索引，并将观测写入 `data/evaluation/`。默认不调用生成模型。
+会使用真实本地 Embedding，沿用原生配置的 `EVIDENCE_RAG_EMBEDDING_MODEL_DIR`，首次可能下载模型。在临时工作空间使用嵌入式 Qdrant 建立评测索引，默认不调用生成模型。输出目录为 `data/evaluation/`，包含 `vector-observations.jsonl`、`hybrid-observations.jsonl` 及对应的 `*-retrieval-report.json`。重复运行会覆盖同名文件，建议用 `--output-dir` 区分各次实验。
 
-`--with-generation` 分支现在通过 `observation_from_events()` 读取 `done.citation_labels`、拒答状态和 SSE 计时。该命令会请求真实聊天模型并保存回答，运行前先确认费用和数据范围。本轮未运行该分支。生成结果仍需人工抽查，引用文档命中率不是逐句事实支持率。
+加 `--with-generation` 会调用真实聊天模型，优先使用网页保存的模型配置，配置文件不存在时回退到环境配置。仅混合检索分支会保存回答、实际引用和拒答状态，并另写 `hybrid-report.json`。运行前先确认费用和数据范围。引用文档命中率不能证明逐句事实支持，仍需人工抽查。
 
 **官方来源文档与真实验收**：
 
@@ -94,12 +101,12 @@ Invoke-RestMethod http://127.0.0.1:8000/api/knowledge-bases
 .\.venv\Scripts\python.exe scripts/run_live_acceptance.py --knowledge-base-id "替换为知识库ID"
 ```
 
-该脚本访问运行中的服务，会调用真实模型，并保存问答历史与观测文件，不是只读测试。默认结果位于 `data/evaluation/langgraph-live-日期/`；问题、回答、原文片段和使用数据可能敏感，分享前先脱敏。
+该脚本访问运行中的服务，会调用真实模型，并保存问答历史与观测文件。默认结果位于 `data/evaluation/langgraph-live-日期/`。观测含问题、回答、引用文件名和耗时等信息，分享前先脱敏。
 
 **已有观测评分**：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/score_evaluation.py data/evaluation/hybrid-observations.jsonl --output data/evaluation/hybrid-report.json
+.\.venv\Scripts\python.exe scripts/score_evaluation.py data/evaluation/hybrid-observations.jsonl --output data/evaluation/hybrid-rescored.json
 ```
 
-评分只依据输入观测，不补造缺失结果。字段说明及来源信息见 [评测材料说明](../evaluation/README.md)。
+评分脚本自动区分纯检索记录和带生成结果的记录，不可将两者混在同一文件中。复评实时验收的 `observations.jsonl` 时加上 `--gold evaluation/langgraph_live_acceptance_cases.jsonl`。字段说明及来源信息见[评测材料说明](../evaluation/README.md)。
